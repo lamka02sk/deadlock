@@ -17,7 +17,7 @@
 Deadlock is a desktop app built on [GPUI](https://www.gpui.rs) and
 [gpui-component](https://github.com/longbridge/gpui-component). Its data grid handles
 millions of rows, and your connections live in a plain project folder you can commit
-next to your code.
+next to your code. An [Android companion](#android-companion) drives it from your phone.
 
 ![Table data grid, dark theme](docs/screenshots/data-grid-dark.png)
 
@@ -29,6 +29,13 @@ next to your code.
 | SQL editor with inline results and the Files panel | Global search (double Shift) |
 | ![Form-based view editor](docs/screenshots/object-editor-dark.png) | ![Table data grid, light theme](docs/screenshots/data-grid-light.png) |
 | Form-based object editor (a view, MySQL) | Data grid in the light theme, with multi-column sort and a cell selection |
+
+The Android companion:
+
+| | | | |
+|---|---|---|---|
+| ![Connections on the phone](docs/screenshots/android-connections-dark.png) | ![Table data on the phone](docs/screenshots/android-data-dark.png) | ![Console with inline results on the phone](docs/screenshots/android-console-dark.png) | ![Table structure on the phone](docs/screenshots/android-structure-dark.png) |
+| Connections | Table data | Console with inline results | Table structure |
 
 ## Features
 
@@ -60,6 +67,7 @@ next to your code.
 
 - Editor with syntax highlighting, autocomplete (objects, columns, keywords), SQL
   formatting, run statement / run file / stop, inline or panel results.
+- Bind variables (Oracle `:name`, PostgreSQL `$1`) are asked for and sent as parameters.
 - Console, query history, explain plans (plain and measured), import (CSV) and export
   (CSV, TSV, JSON, SQL).
 
@@ -86,7 +94,21 @@ next to your code.
 - TLS modes (Off, Prefer, Require, Verify certificate) and SSH tunnels with key file,
   SSH agent or password, plus host key checking.
 - Connections reconnect after a lost session.
-- Light, dark or system theme, and every shortcut can be rebound in Settings.
+
+**Look and feel**
+
+- Light, dark or system theme, your own interface and code fonts, and every shortcut can
+  be rebound in Settings.
+- Animations for things that appear or change state, and a mouse wheel that glides
+  instead of jumping. Both can be turned off in Settings → Appearance, and both follow
+  the system's reduced-motion preference.
+- While the system saves power, Deadlock draws 30 frames a second. The status bar says
+  so and switches to full speed.
+
+**On your phone**
+
+- The [Android companion](#android-companion) drives a running Deadlock over your VPN:
+  browse, edit rows, run SQL, change structure and objects, on every engine.
 
 ## Install
 
@@ -174,12 +196,25 @@ view (one row as a column / value list).
 
 `android/` holds a phone app that drives Deadlock running on your computer. The phone has
 no database drivers: connections, SSH tunnels and passwords stay on the computer, and the
-app talks to the desktop over your VPN. From the phone you can browse a project's
-databases, read and edit rows, run SQL in query and console tabs, change table structure
-and objects, edit the project's `.sql` files and create connections.
+app talks to the desktop over your VPN. It works with every engine the desktop does.
 
-It needs the desktop app running and a VPN between the phone and the computer (Tailscale
-or NetBird). The desktop's remote server is off by default.
+From the phone you can:
+
+- browse a project's databases and search across them;
+- read and edit rows, with the same pending changes, review and Auto / Manual
+  transactions as on the desktop;
+- run SQL in query, file and console tabs, with completion, a key strip for SQL
+  punctuation, bind variables, Format and the query history;
+- change table structure and edit views, routines, triggers, sequences and the other
+  objects, always with the statements shown before they run;
+- edit the project's `.sql` files, also without a database connection;
+- create connections.
+
+It can ask for your fingerprint or screen lock when it opens, takes a hardware keyboard's
+shortcuts and has a light and a dark theme.
+
+It needs Android 8.0 or newer, the desktop app running and a VPN between the phone and
+the computer (Tailscale or NetBird). The desktop's remote server is off by default.
 
 1. On the computer, open Settings → Remote, type the computer's VPN address and turn the
    server on. The port is 47600 unless you change it.
@@ -235,7 +270,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
 
 ## Status and roadmap
 
-Deadlock is at version 0.1 and under active development. The planned phases are built
+Deadlock is at version 0.2 and under active development. The planned phases are built
 for all five engines; the per-phase notes, including known gaps, are in
 [PLAN.md](PLAN.md). Not done yet:
 
