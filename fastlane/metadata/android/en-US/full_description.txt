@@ -1,0 +1,20 @@
+Deadlock for Android is the phone companion of Deadlock, an open-source database IDE for MySQL, MariaDB, PostgreSQL, Oracle and Redis that runs on your computer (Linux and macOS).
+
+The app has no database drivers of its own. It talks to Deadlock running on your computer, over your VPN (Tailscale, NetBird or similar). Database connections, SSH tunnels and passwords stay on the computer; the phone never receives a saved password. Without the desktop app this app does nothing.
+
+From the phone you can:
+
+* browse a project's databases and search across them
+* read and edit rows, with pending changes you review before they are applied, and Auto or Manual transactions
+* run SQL in query, file and console tabs, with completion, a key strip for SQL punctuation, bind variables, formatting and the query history
+* change table structure and edit views, routines, triggers, sequences and other objects; the statements are always shown before they run
+* edit the project's .sql files, also without a database connection
+* create connections
+
+Production connections ask before every change, and read-only connections refuse writes, as on the desktop.
+
+Pairing: turn the remote server on in the desktop's Settings → Remote (it is off by default and listens on the one address you type), start pairing there and enter the six-digit code in the app. A paired phone can be revoked on the computer at any time. The app can ask for your fingerprint or screen lock when it opens.
+
+The link has no encryption of its own: the VPN is the encryption. Do not expose the desktop's port to a network your VPN does not cover.
+
+The desktop app, its source and the security notes are at https://github.com/lamka02sk/deadlock

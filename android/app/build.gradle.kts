@@ -8,17 +8,22 @@ android {
     namespace = "io.github.lamka02sk.deadlock"
     compileSdk = 36
 
-    // The desktop's version, read from its Cargo.toml as the packaging scripts do: one number for a release.
-    // The code is 0.2.0 → 200, so it grows with every release.
-    val version = Regex("^version = \"(.*)\"", RegexOption.MULTILINE)
-        .find(file("../../crates/deadlock/Cargo.toml").readText())!!.groupValues[1]
-
     defaultConfig {
         applicationId = "io.github.lamka02sk.deadlock"
         minSdk = 26
         targetSdk = 36
-        versionCode = version.split(".").map(String::toInt).let { (major, minor, patch) -> major * 10_000 + minor * 100 + patch }
-        versionName = version
+        // Written out, not computed: F-Droid reads these two lines with a regex and does not run Gradle.
+        // The code is the name's numbers, 0.2.0 → 200, so it grows with every release.
+        versionCode = 200
+        versionName = "0.2.0"
+    }
+
+    // The desktop's version is the release's: a release that bumps one and not the other stops here.
+    val desktop = Regex("^version = \"(.*)\"", RegexOption.MULTILINE)
+        .find(file("../../crates/deadlock/Cargo.toml").readText())!!.groupValues[1]
+    val code = desktop.split(".").map(String::toInt).let { (major, minor, patch) -> major * 10_000 + minor * 100 + patch }
+    check(defaultConfig.versionName == desktop && defaultConfig.versionCode == code) {
+        "crates/deadlock/Cargo.toml is at $desktop: set versionName = \"$desktop\" and versionCode = $code in android/app/build.gradle.kts"
     }
 
     // A release key from Gradle properties or the environment, never from the repository: -PdeadlockKeystore=…
