@@ -6,6 +6,8 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
 ### Added
 
 - PostgreSQL, as a fifth engine. One connection opens one database and the sidebar lists
@@ -251,7 +253,8 @@ First tagged version.
   shortcuts.
 - Linux packages (`.deb`, AppImage) and a macOS `.dmg`, attached to the release by CI.
 
-[Unreleased]: https://github.com/lamka02sk/deadlock/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/lamka02sk/deadlock/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/lamka02sk/deadlock/compare/v0.1.6...v0.2.0
 [0.1.6]: https://github.com/lamka02sk/deadlock/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/lamka02sk/deadlock/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/lamka02sk/deadlock/compare/v0.1.3...v0.1.4
