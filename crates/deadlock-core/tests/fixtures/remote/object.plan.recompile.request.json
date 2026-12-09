@@ -1,0 +1,15 @@
+{
+  "id": 94,
+  "method": "object.plan",
+  "params": {
+    "session": 2,
+    "change": {
+      "kind": "recompile",
+      "object": {
+        "schema": "shop",
+        "name": "order_totals",
+        "kind": "view"
+      }
+    }
+  }
+}

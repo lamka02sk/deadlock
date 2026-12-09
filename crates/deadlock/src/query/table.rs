@@ -155,6 +155,8 @@ pub struct TableData {
     pub widths: BTreeMap<String, f32>,
     /// The grid drawn turned: fields down, records across (see [`Grid::transposed`]).
     transposed: bool,
+    /// When the grid last came, for its fade (the body mounts again on a tab switch).
+    filled: Option<crate::motion::Recent<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -225,6 +227,7 @@ pub(super) fn data(
         redis: None,
         widths: BTreeMap::new(),
         transposed: false,
+        filled: None,
         _subs: subs,
     }
 }
@@ -288,6 +291,8 @@ impl QueryTab {
         let sql = edit::select_sql(&t.table, info, &filter, &order)?;
         let dialect = if info.oracle {
             Dialect::Oracle
+        } else if info.postgres {
+            Dialect::Postgres
         } else {
             Dialect::Mysql {
                 backslash_escapes: info.backslash_escapes,
@@ -717,8 +722,8 @@ impl QueryTab {
                     .iter()
                     .map(|c| deadlock_core::driver::Column {
                         name: c.name.clone(),
-                        // Oracle's own type; MySQL's base type.
-                        type_name: if info.oracle {
+                        // Oracle's and PostgreSQL's own type; MySQL's base type.
+                        type_name: if info.oracle || info.postgres {
                             &c.column_type
                         } else {
                             &c.data_type
@@ -771,6 +776,7 @@ impl QueryTab {
                 ];
                 if let Some(t) = self.table.as_mut() {
                     t.grid = Some(table.clone());
+                    crate::motion::Recent::mark(&mut t.filled, ());
                     t._subs.truncate(2);
                     t._subs.extend(subs);
                 }
@@ -1891,7 +1897,11 @@ fn paste_grid(text: &str, fill: Option<(usize, usize)>) -> Vec<Vec<&str>> {
 /// just a list of `col` or `` `col` ``, each optionally followed by `asc` or `desc`.
 /// Empty text is an empty list.
 fn sort_of(info: &TableInfo, order: &str) -> Option<Vec<(usize, bool)>> {
-    let quote = if info.oracle { '"' } else { '`' };
+    let quote = if info.oracle || info.postgres {
+        '"'
+    } else {
+        '`'
+    };
     let mut rest = order.trim();
     let mut keys: Vec<(usize, bool)> = Vec::new();
     while !rest.is_empty() {
@@ -2571,13 +2581,23 @@ pub(super) fn render(this: &mut QueryTab, cx: &mut Context<QueryTab>) -> AnyElem
     let key_body = super::key::body(this, cx);
     let body = match &t.grid {
         _ if key_body.is_some() => key_body.unwrap_or_else(|| div().into_any_element()),
-        Some(g) => grid_text(
-            grid_actions(div().key_context("Results"), g)
-                .size_full()
-                .text_color(p.tx)
-                .child(DataTable::new(g).bordered(false)),
-        )
-        .into_any_element(),
+        Some(g) => {
+            let grid = grid_text(
+                grid_actions(div().key_context("Results"), g)
+                    .size_full()
+                    .text_color(p.tx)
+                    .child(DataTable::new(g).bordered(false)),
+            );
+            match crate::motion::Recent::serial(t.filled.as_ref(), crate::motion::STANDARD, |_| {
+                true
+            }) {
+                Some(serial) => {
+                    crate::motion::fade_in(grid, ("rows-in", serial), crate::motion::STANDARD)
+                        .into_any_element()
+                }
+                None => grid.into_any_element(),
+            }
+        }
         None => div()
             .size_full()
             .p(px(16.))
@@ -2607,107 +2627,111 @@ pub(super) fn render(this: &mut QueryTab, cx: &mut Context<QueryTab>) -> AnyElem
             })
         });
         let noun = if pending == 1 { "change" } else { "changes" };
-        div()
-            .id("pending")
-            .flex()
-            .flex_wrap()
-            .flex_none()
-            .items_start()
-            .gap_x(px(24.))
-            .gap_y(px(12.))
-            .px(px(20.))
-            .py(px(16.))
-            .bg(p.warn_bg)
-            .border_t_1()
-            .border_color(p.warn_line)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .min_w_0()
-                    .flex_grow(1.)
-                    .flex_shrink(1.)
-                    .flex_basis(px(200.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("{pending} pending {noun}")),
-                    )
-                    .child(
-                        div()
-                            .text_color(p.tx2)
-                            .line_height(gpui_kit::relative(1.5))
-                            .child(match &key_panel {
-                                Some((sentence, _)) => sentence.clone(),
-                                None => format!("{summary} {}", mode_sentence(mode)),
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("pending-sql")
-                    .flex_grow(3.)
-                    .flex_shrink(1.)
-                    .flex_basis(px(420.))
-                    .min_w_0()
-                    .max_h(px(20. * 8. + 18.))
-                    .overflow_scroll()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .bg(p.bg)
-                    .border_1()
-                    .border_color(p.warn_line)
-                    .rounded(RADIUS)
-                    .font_family(mono_font())
-                    .text_size(crate::theme::data_size())
-                    .line_height(px(20.))
-                    .whitespace_nowrap()
-                    .child(match &key_panel {
-                        Some((_, commands)) => super::key::panel_commands(commands, &p),
-                        None => selectable_sql("pending-sql-text", &sql, &p).into_any_element(),
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(
-                        button(
-                            "discard",
-                            ButtonKind::Outline,
-                            !t.busy,
-                            "Discard every pending change",
-                            cx,
+        crate::motion::fade_in(
+            div()
+                .id("pending")
+                .flex()
+                .flex_wrap()
+                .flex_none()
+                .items_start()
+                .gap_x(px(24.))
+                .gap_y(px(12.))
+                .px(px(20.))
+                .py(px(16.))
+                .bg(p.warn_bg)
+                .border_t_1()
+                .border_color(p.warn_line)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .min_w_0()
+                        .flex_grow(1.)
+                        .flex_shrink(1.)
+                        .flex_basis(px(200.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{pending} pending {noun}")),
                         )
-                        .child("Discard changes")
-                        .when(!t.busy, |b| {
-                            b.clickable(
-                                cx.listener(|this, _, window, cx| this.discard_button(window, cx)),
+                        .child(
+                            div()
+                                .text_color(p.tx2)
+                                .line_height(gpui_kit::relative(1.5))
+                                .child(match &key_panel {
+                                    Some((sentence, _)) => sentence.clone(),
+                                    None => format!("{summary} {}", mode_sentence(mode)),
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("pending-sql")
+                        .flex_grow(3.)
+                        .flex_shrink(1.)
+                        .flex_basis(px(420.))
+                        .min_w_0()
+                        .max_h(px(20. * 8. + 18.))
+                        .overflow_scroll()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(p.warn_line)
+                        .rounded(RADIUS)
+                        .font_family(mono_font())
+                        .text_size(crate::theme::data_size())
+                        .line_height(px(20.))
+                        .whitespace_nowrap()
+                        .child(match &key_panel {
+                            Some((_, commands)) => super::key::panel_commands(commands, &p),
+                            None => selectable_sql("pending-sql-text", &sql, &p).into_any_element(),
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(
+                            button(
+                                "discard",
+                                ButtonKind::Outline,
+                                !t.busy,
+                                "Discard every pending change",
+                                cx,
                             )
-                        }),
-                    )
-                    .child(
-                        button(
-                            "submit",
-                            ButtonKind::Primary,
-                            !t.busy,
-                            if key {
-                                "Run the commands together in MULTI / EXEC"
-                            } else {
-                                "Run the changes in one transaction"
-                            },
-                            cx,
+                            .child("Discard changes")
+                            .when(!t.busy, |b| {
+                                b.clickable(cx.listener(|this, _, window, cx| {
+                                    this.discard_button(window, cx)
+                                }))
+                            }),
                         )
-                        .child(format!("Submit {pending} {noun}"))
-                        .when(!t.busy, |b| {
-                            b.clickable(cx.listener(|this, _, window, cx| {
-                                this.submit_table(window, cx).detach()
-                            }))
-                        }),
-                    ),
-            )
+                        .child(
+                            button(
+                                "submit",
+                                ButtonKind::Primary,
+                                !t.busy,
+                                if key {
+                                    "Run the commands together in MULTI / EXEC"
+                                } else {
+                                    "Run the changes in one transaction"
+                                },
+                                cx,
+                            )
+                            .child(format!("Submit {pending} {noun}"))
+                            .when(!t.busy, |b| {
+                                b.clickable(cx.listener(|this, _, window, cx| {
+                                    this.submit_table(window, cx).detach()
+                                }))
+                            }),
+                        ),
+                ),
+            "pending-in",
+            crate::motion::STANDARD,
+        )
     });
     let dialog = this.cell.as_ref().and_then(|e| match &e.field {
         Field::Dialog(state) => Some((state.clone(), e.col, e.error.clone())),
@@ -2718,103 +2742,112 @@ pub(super) fn render(this: &mut QueryTab, cx: &mut Context<QueryTab>) -> AnyElem
             .column(c)
             .map_or_else(String::new, |c| format!("{} · {}", c.name, c.column_type));
         let binary = this.column(c).is_some_and(|c| c.is_binary());
-        div()
-            .id("cell-dialog")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(hsla(0., 0., 0., 0.3))
-            .child(
-                div()
-                    .key_context("CellEditor")
-                    .w(px(560.))
-                    .p(px(16.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .bg(p.bg)
-                    .border_1()
-                    .border_color(p.line)
-                    .rounded(RADIUS)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-                    .when(binary, |d| {
-                        d.child(
+        crate::motion::scrim(
+            div()
+                .id("cell-dialog")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(hsla(0., 0., 0., 0.3))
+                .child(crate::motion::card(
+                    div()
+                        .key_context("CellEditor")
+                        .w(px(560.))
+                        .p(px(16.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(p.line)
+                        .rounded(RADIUS)
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+                        .when(binary, |d| {
+                            d.child(
+                                div()
+                                    .text_size(small_size())
+                                    .text_color(p.tx3)
+                                    .child("Binary value as hex, like 0x89504E47."),
+                            )
+                        })
+                        .child(
                             div()
-                                .text_size(small_size())
-                                .text_color(p.tx3)
-                                .child("Binary value as hex, like 0x89504E47."),
+                                .h(px(220.))
+                                .border_1()
+                                .border_color(p.line2)
+                                .rounded(RADIUS)
+                                .font_family(mono_font())
+                                .text_size(crate::theme::data_size())
+                                .child(Textarea::new(&state).appearance(false).h_full()),
                         )
-                    })
-                    .child(
-                        div()
-                            .h(px(220.))
-                            .border_1()
-                            .border_color(p.line2)
-                            .rounded(RADIUS)
-                            .font_family(mono_font())
-                            .text_size(crate::theme::data_size())
-                            .child(Textarea::new(&state).appearance(false).h_full()),
-                    )
-                    .children(
-                        error.map(|e| div().text_size(small_size()).text_color(p.danger).child(e)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(
-                                button(
-                                    "cell-null",
-                                    ButtonKind::Outline,
-                                    true,
-                                    format!("Set NULL ({})", crate::keymap::label("set-null", cx)),
-                                    cx,
+                        .children(
+                            error.map(|e| {
+                                div().text_size(small_size()).text_color(p.danger).child(e)
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    button(
+                                        "cell-null",
+                                        ButtonKind::Outline,
+                                        true,
+                                        format!(
+                                            "Set NULL ({})",
+                                            crate::keymap::label("set-null", cx)
+                                        ),
+                                        cx,
+                                    )
+                                    .child("Set NULL")
+                                    .clickable(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.set_selected(Edit::Value(Value::Null), window, cx);
+                                        },
+                                    )),
                                 )
-                                .child("Set NULL")
-                                .clickable(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.set_selected(Edit::Value(Value::Null), window, cx);
-                                    },
-                                )),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                button(
-                                    "cell-cancel",
-                                    ButtonKind::Outline,
-                                    true,
-                                    "Cancel (Esc)",
-                                    cx,
+                                .child(div().flex_1())
+                                .child(
+                                    button(
+                                        "cell-cancel",
+                                        ButtonKind::Outline,
+                                        true,
+                                        "Cancel (Esc)",
+                                        cx,
+                                    )
+                                    .child("Cancel")
+                                    .clickable(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.cancel_edit(cx);
+                                            this.focus_table(window, cx);
+                                        },
+                                    )),
                                 )
-                                .child("Cancel")
-                                .clickable(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.cancel_edit(cx);
-                                        this.focus_table(window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                button(
-                                    "cell-save",
-                                    ButtonKind::Primary,
-                                    true,
-                                    "Keep the value (Ctrl+Enter)",
-                                    cx,
-                                )
-                                .child("Keep value")
-                                .clickable(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.commit_edit(window, cx);
-                                    },
-                                )),
-                            ),
-                    ),
-            )
+                                .child(
+                                    button(
+                                        "cell-save",
+                                        ButtonKind::Primary,
+                                        true,
+                                        "Keep the value (Ctrl+Enter)",
+                                        cx,
+                                    )
+                                    .child("Keep value")
+                                    .clickable(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.commit_edit(window, cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                    "card-in",
+                )),
+            "scrim-in",
+        )
     });
     div()
         .key_context("TableData")

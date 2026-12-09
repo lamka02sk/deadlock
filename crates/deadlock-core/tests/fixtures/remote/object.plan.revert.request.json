@@ -1,0 +1,15 @@
+{
+  "id": 95,
+  "method": "object.plan",
+  "params": {
+    "session": 2,
+    "change": {
+      "kind": "revert",
+      "object": {
+        "schema": "shop",
+        "name": "order_totals",
+        "kind": "view"
+      }
+    }
+  }
+}

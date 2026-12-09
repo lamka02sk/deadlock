@@ -1,0 +1,10 @@
+{
+  "id": 12,
+  "method": "tree.definition",
+  "params": {
+    "session": 2,
+    "schema": "shop",
+    "name": "orders",
+    "kind": "table"
+  }
+}

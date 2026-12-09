@@ -1,0 +1,7 @@
+{
+  "id": 42,
+  "error": {
+    "code": "too_large",
+    "message": "the file is over 4 MiB: open it on the desktop"
+  }
+}

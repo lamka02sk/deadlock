@@ -1,0 +1,13 @@
+{
+  "id": 76,
+  "method": "structure.preview",
+  "params": {
+    "session": 2,
+    "schema": "deadlock",
+    "table": "orders",
+    "action": {
+      "kind": "drop_foreign_key",
+      "name": "orders_customer"
+    }
+  }
+}

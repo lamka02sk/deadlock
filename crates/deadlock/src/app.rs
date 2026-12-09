@@ -117,6 +117,7 @@ fn start(
     };
     cx.set_global(HistoryDb(history));
     crate::settings::init(cx);
+    crate::remote::apply(cx);
     crate::keymap::init(cx);
     cx.on_action(|_: &OpenProject, cx| show_welcome(cx));
     // Deferred: the key's window is busy dispatching it and cannot be updated yet.
@@ -253,11 +254,7 @@ pub(crate) fn show_welcome(cx: &mut App) {
         log("focused open-project window", cx);
         return;
     }
-    let options = WindowOptions {
-        app_id: Some(APP_ID.into()),
-        window_bounds: Some(WindowBounds::centered(size(px(880.), px(600.)), cx)),
-        ..Default::default()
-    };
+    let options = window_options(WindowBounds::centered(size(px(880.), px(600.)), cx), cx);
     match gpui_kit::open_window(options, cx, |window, cx| {
         theme::follow_system(window, cx);
         window.set_window_title("Deadlock");
@@ -269,6 +266,44 @@ pub(crate) fn show_welcome(cx: &mut App) {
         }
         Err(e) => eprintln!("deadlock: cannot open a window: {e:#}"),
     }
+}
+
+/// What every Deadlock window opens with. GPUI fixes the power saver's frame limit
+/// here: a window keeps the one it opened with.
+fn window_options(bounds: WindowBounds, cx: &App) -> WindowOptions {
+    let mut options = WindowOptions {
+        app_id: Some(APP_ID.into()),
+        window_bounds: Some(bounds),
+        ..Default::default()
+    };
+    if crate::settings::get(cx).full_speed_on_power_saver {
+        options.low_power_frame_interval = None;
+    }
+    options
+}
+
+/// Opens the project of window `old` in a new window, which takes the window options
+/// as the settings say now, then closes `old`. `old` stays when the new one fails.
+///
+/// # Errors
+/// As [`open_project`].
+pub(crate) fn reopen_project(
+    old: AnyWindowHandle,
+    root: &Path,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    // Out of the registry first, or `open_project` would only focus `old`.
+    let was = cx.global_mut::<Registry>().projects.remove(root);
+    if let Err(e) = open_project(root, false, cx) {
+        if let Some(handle) = was {
+            cx.global_mut::<Registry>()
+                .projects
+                .insert(root.to_path_buf(), handle);
+        }
+        return Err(e);
+    }
+    let _ = old.update(cx, |_, window, _| window.remove_window());
+    Ok(())
 }
 
 /// Focuses the project's window, or opens the project in a new one.
@@ -288,14 +323,13 @@ pub(crate) fn open_project(path: &Path, forwarded: bool, cx: &mut App) -> anyhow
     }
     let project = Project::open(&root)?;
     let title = format!("{} — Deadlock", project.name());
-    let options = WindowOptions {
-        app_id: Some(APP_ID.into()),
-        window_bounds: Some(match project.state.window {
+    let options = window_options(
+        match project.state.window {
             Some(w) => to_bounds(w),
             None => WindowBounds::centered(size(px(1280.), px(800.)), cx),
-        }),
-        ..Default::default()
-    };
+        },
+        cx,
+    );
     let (handle, shell) = gpui_kit::open_window(options, cx, |window, cx| {
         theme::follow_system(window, cx);
         window.set_window_title(&title);

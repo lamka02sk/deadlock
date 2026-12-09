@@ -1435,9 +1435,12 @@ pub(super) fn dialog(this: &QueryTab, cx: &mut Context<QueryTab>) -> Option<AnyE
             .into_any_element(),
     );
     Some(
-        modal("key-dialog", 440., title, Some(sub.into()), body, &p)
-            .on_action(cx.listener(|this, _: &input::Escape, _, cx| this.close_dialog(cx)))
-            .into_any_element(),
+        crate::motion::scrim(
+            modal("key-dialog", 440., title, Some(sub.into()), body, &p)
+                .on_action(cx.listener(|this, _: &input::Escape, _, cx| this.close_dialog(cx))),
+            "scrim-in",
+        )
+        .into_any_element(),
     )
 }
 

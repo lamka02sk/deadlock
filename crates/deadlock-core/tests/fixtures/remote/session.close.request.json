@@ -1,0 +1,7 @@
+{
+  "id": 9,
+  "method": "session.close",
+  "params": {
+    "session": 2
+  }
+}

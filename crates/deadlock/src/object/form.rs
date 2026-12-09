@@ -172,6 +172,29 @@ fn name() -> Field {
     )
 }
 
+/// A PostgreSQL trigger's name, without the ` on table` its object name carries.
+fn trigger_name() -> Field {
+    text(
+        "name",
+        "Name",
+        true,
+        (
+            |d| {
+                d.object
+                    .name
+                    .rsplit_once(" on ")
+                    .map_or_else(|| d.object.name.clone(), |(t, _)| t.to_owned())
+            },
+            |d, s| {
+                d.object.name = match d.object.name.rsplit_once(" on ") {
+                    Some((_, table)) => format!("{s} on {table}"),
+                    None => s.to_owned(),
+                };
+            },
+        ),
+    )
+}
+
 /// The "Runs" choice of an event: which schedule fields show.
 pub(crate) const RUNS: &str = "runs";
 const EVERY: &str = "Recurring (EVERY)";
@@ -184,8 +207,49 @@ const NO_ACCESS: &str = "not set";
 /// object does not exist yet (Build deferred shows only then).
 pub(crate) fn layout(flavor: Flavor, draft: &ObjectDraft, new: bool) -> Vec<Group> {
     let oracle = flavor == Flavor::Oracle;
+    let postgres = flavor == Flavor::Postgres;
     let kind = draft.object.kind;
     match &draft.props {
+        Properties::View(_) if postgres => vec![Group {
+            title: "Properties",
+            rows: vec![vec![
+                name(),
+                hinted(
+                    text("columns", "Columns", true, text!(View.columns)),
+                    "none: the query's",
+                ),
+                select(
+                    "check",
+                    "Check option",
+                    vec!["NONE", "CASCADED", "LOCAL"],
+                    pick!(View.check: ViewCheck),
+                ),
+            ]],
+            hint: Some(
+                "CREATE OR REPLACE keeps grants, but can only add columns at the end of the \
+                 view's list.",
+            ),
+        }],
+        Properties::MaterializedView(_) if postgres => {
+            let mut row = vec![name()];
+            if new {
+                row.push(check(
+                    "deferred",
+                    "Create without data (WITH NO DATA)",
+                    flag!(MaterializedView.build_deferred),
+                ));
+            }
+            vec![Group {
+                title: "Properties",
+                rows: vec![row],
+                hint: Some(
+                    "A change to the query drops and creates the materialized view in one \
+                     transaction, and grants what it had again. REFRESH MATERIALIZED VIEW \
+                     reloads its data.",
+                ),
+            }]
+        }
+        Properties::Trigger(_) if postgres => postgres_trigger(),
         Properties::View(_) if oracle => vec![Group {
             title: "Properties",
             rows: vec![
@@ -297,7 +361,7 @@ pub(crate) fn layout(flavor: Flavor, draft: &ObjectDraft, new: bool) -> Vec<Grou
         Properties::Routine(_) => routine(oracle, kind),
         Properties::Trigger(_) => trigger(oracle),
         Properties::Event(_) => event(draft),
-        Properties::Sequence(_) => sequence(oracle, new),
+        Properties::Sequence(_) => sequence(oracle, postgres, new),
         Properties::Synonym(_) => vec![Group {
             title: "Properties",
             rows: vec![
@@ -607,6 +671,83 @@ fn trigger(oracle: bool) -> Vec<Group> {
     }]
 }
 
+/// A PostgreSQL trigger: on a table of its own schema, any of the three events, a
+/// trigger function to call; no order (PostgreSQL fires them by name).
+fn postgres_trigger() -> Vec<Group> {
+    macro_rules! event_check {
+        ($key:literal, $e:ident) => {
+            check(
+                $key,
+                TriggerEvent::$e.sql(),
+                (
+                    |d| match &d.props {
+                        Properties::Trigger(t) => t.events.contains(&TriggerEvent::$e).to_string(),
+                        _ => String::new(),
+                    },
+                    |d, s| {
+                        if let Properties::Trigger(t) = &mut d.props {
+                            t.events.retain(|e| *e != TriggerEvent::$e);
+                            if s == "true" {
+                                t.events.push(TriggerEvent::$e);
+                                t.events.sort_by_key(|e| *e as u8);
+                            }
+                        }
+                    },
+                ),
+            )
+        };
+    }
+    vec![Group {
+        title: "When it fires",
+        rows: vec![
+            vec![
+                trigger_name(),
+                text("table", "On", true, text!(Trigger.table)),
+                select(
+                    "timing",
+                    "Timing",
+                    sqls(Timing::ALL, Timing::sql),
+                    pick!(Trigger.timing: Timing),
+                ),
+            ],
+            vec![
+                event_check!("insert", Insert),
+                event_check!("update", Update),
+                event_check!("delete", Delete),
+                check("row", "For each row", flag!(Trigger.for_each_row)),
+                check("enabled", "Enabled", flag!(Trigger.enabled)),
+            ],
+            vec![
+                hinted(
+                    text(
+                        "update_columns",
+                        "Update of columns",
+                        true,
+                        (
+                            |d| match &d.props {
+                                Properties::Trigger(t) => t.update_columns.join(", "),
+                                _ => String::new(),
+                            },
+                            |d, s| {
+                                if let Properties::Trigger(t) = &mut d.props {
+                                    t.update_columns = split_list(s);
+                                }
+                            },
+                        ),
+                    ),
+                    "any column",
+                ),
+                hinted(text("when", "When", true, text!(Trigger.when)), "always"),
+            ],
+        ],
+        hint: Some(
+            "The trigger runs a trigger function (RETURNS trigger): name it below, like \
+             audit() or app.audit(). INSTEAD OF works on views only and is always row level. \
+             A change drops and creates the trigger in one transaction.",
+        ),
+    }]
+}
+
 /// `a, b ,c` → `[a, b, c]`.
 fn split_list(s: &str) -> Vec<String> {
     s.split(',')
@@ -766,7 +907,7 @@ fn event(draft: &ObjectDraft) -> Vec<Group> {
     ]
 }
 
-fn sequence(oracle: bool, new: bool) -> Vec<Group> {
+fn sequence(oracle: bool, postgres: bool, new: bool) -> Vec<Group> {
     let mut first = vec![name()];
     // Oracle fixes Start with after create: Restart with covers it.
     if new || !oracle {
@@ -818,6 +959,8 @@ fn sequence(oracle: bool, new: bool) -> Vec<Group> {
                 "current",
                 if oracle {
                     "Last number (cache high-water)"
+                } else if postgres {
+                    "Last value"
                 } else {
                     "Next uncached value"
                 },
@@ -861,7 +1004,7 @@ pub(crate) fn parse_mode(label: &str) -> Option<ParamMode> {
 }
 
 /// The body editor's title, getter and setter; `None` for kinds without one.
-pub(crate) fn body(draft: &ObjectDraft) -> Option<(&'static str, Get, Set)> {
+pub(crate) fn body(draft: &ObjectDraft, flavor: Flavor) -> Option<(&'static str, Get, Set)> {
     Some(match &draft.props {
         Properties::View(_) => {
             let (g, s) = text!(View.query);
@@ -886,7 +1029,7 @@ pub(crate) fn body(draft: &ObjectDraft) -> Option<(&'static str, Get, Set)> {
         Properties::Source(_) => {
             let (g, s) = text!(Source.spec);
             (
-                if source_has_body(draft.object.kind) {
+                if source_has_body(draft.object.kind, flavor) {
                     "Spec"
                 } else {
                     "Source"
@@ -904,9 +1047,10 @@ pub(crate) fn source_body() -> (Get, Set) {
     text!(Source.body)
 }
 
-/// Packages and types have a body part next to the spec.
-pub(crate) fn source_has_body(kind: ObjectKind) -> bool {
-    matches!(kind, ObjectKind::Package | ObjectKind::Type)
+/// Oracle packages and types have a body part next to the spec; a PostgreSQL type is
+/// one statement.
+pub(crate) fn source_has_body(kind: ObjectKind, flavor: Flavor) -> bool {
+    flavor != Flavor::Postgres && matches!(kind, ObjectKind::Package | ObjectKind::Type)
 }
 
 /// Whether Apply asks first: always on Production; on Stage when the plan is not
@@ -1102,7 +1246,9 @@ pub(crate) fn status_chips(def: &ObjectDefinition) -> Vec<(String, bool)> {
 /// are always enabled and show none.
 pub(crate) fn enabled_chip(flavor: Flavor, props: &Properties) -> Option<bool> {
     match props {
-        Properties::Trigger(t) if flavor == Flavor::Oracle => Some(t.enabled),
+        Properties::Trigger(t) if matches!(flavor, Flavor::Oracle | Flavor::Postgres) => {
+            Some(t.enabled)
+        }
         Properties::Event(e) => Some(e.status == EventStatus::Enable),
         _ => None,
     }

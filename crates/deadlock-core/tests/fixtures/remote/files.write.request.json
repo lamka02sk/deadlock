@@ -1,0 +1,10 @@
+{
+  "id": 52,
+  "method": "files.write",
+  "params": {
+    "project": "/home/me/shop",
+    "path": "reports/daily.sql",
+    "text": "select * from orders\n",
+    "modified": 1764000000123
+  }
+}

@@ -10,7 +10,9 @@
 use std::fmt;
 
 use crate::connection::Engine;
-use crate::split::{block_comment_end, line_end, q_quote_end, quoted_end};
+use crate::split::{
+    Lexing, block_comment_end, executable_opener, line_end, q_quote_end, quoted_end,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -71,8 +73,14 @@ impl Statement {
 
 /// Classifies one SQL statement for `engine` (MySQL, MariaDB or Oracle).
 pub fn classify(text: &str, engine: Engine) -> Statement {
+    classify_in(text, engine, Lexing::default())
+}
+
+/// [`classify`] for a MySQL / MariaDB session that lexes as `lexing` says.
+pub fn classify_in(text: &str, engine: Engine, lexing: Lexing) -> Statement {
     let mysql = matches!(engine, Engine::Mysql | Engine::Mariadb);
-    let words = words(text, mysql);
+    let pg = engine == Engine::Postgres;
+    let words = words(text, mysql, pg, lexing);
     let Some((first, depth)) = words.first() else {
         return statement(Kind::Read, "", None, false);
     };
@@ -90,7 +98,79 @@ pub fn classify(text: &str, engine: Engine) -> Statement {
         .filter(|(_, d)| *d == 0)
         .map(|(w, _)| w.as_str())
         .collect();
+    if pg {
+        // PostgreSQL's DDL is transactional: nothing commits on its own.
+        let mut s = postgres(&top, &words);
+        s.implicit_commit = false;
+        return s;
+    }
     of(&top, mysql)
+}
+
+/// PostgreSQL's own statements; the rest read as the other engines'. `all` holds the
+/// words at every depth, for `EXPLAIN (ANALYZE) …`.
+fn postgres(w: &[&str], all: &[(String, u32)]) -> Statement {
+    use Kind::{Ddl, Read, Transaction, Write};
+    let verb = w.first().copied().unwrap_or_default();
+    let second = w.get(1).copied().unwrap_or_default();
+    let has = |k: &str| w.contains(&k);
+    let st = |kind| statement(kind, verb, None, false);
+    // Settings that lift read-only mode or change how strings are read.
+    let unsafe_setting = |names: &[&str]| {
+        names.iter().any(|n| {
+            matches!(
+                *n,
+                "DEFAULT_TRANSACTION_READ_ONLY"
+                    | "TRANSACTION_READ_ONLY"
+                    | "STANDARD_CONFORMING_STRINGS"
+                    | "BACKSLASH_QUOTE"
+                    | "ROLE"
+                    | "AUTHORIZATION"
+                    | "ALL"
+            )
+        })
+    };
+    match verb {
+        "BEGIN" | "START" | "END" | "ABORT" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE"
+        | "LOCK" => st(Transaction),
+        "PREPARE" if second == "TRANSACTION" => st(Transaction),
+        "SET" if second == "TRANSACTION" || second == "SESSION" && has("CHARACTERISTICS") => {
+            let read_write = w.windows(2).any(|p| p == ["READ", "WRITE"]);
+            st(if read_write { Write } else { Transaction })
+        }
+        "SET" | "RESET" if unsafe_setting(&w[1..]) => st(Write),
+        "SET" | "RESET" | "SHOW" | "LISTEN" | "UNLISTEN" | "FETCH" | "MOVE" | "CLOSE"
+        | "DECLARE" | "DEALLOCATE" => st(Read),
+        "DISCARD" => st(Write),
+        "DO" | "CALL" | "NOTIFY" | "REFRESH" => st(Write),
+        "COPY" => st(if has("FROM") { Write } else { Read }),
+        // `SELECT … INTO t` creates table t.
+        "SELECT" if has("INTO") => st(Ddl),
+        "EXPLAIN" if all.iter().any(|(x, d)| *d <= 1 && x == "ANALYZE") => {
+            match w.iter().skip(1).position(|x| {
+                matches!(
+                    *x,
+                    "SELECT"
+                        | "INSERT"
+                        | "UPDATE"
+                        | "DELETE"
+                        | "MERGE"
+                        | "TABLE"
+                        | "VALUES"
+                        | "WITH"
+                        | "CREATE"
+                        | "EXECUTE"
+                        | "DECLARE"
+                )
+            }) {
+                Some(i) => postgres(&w[i + 1..], &[]),
+                None => st(Read),
+            }
+        }
+        "VACUUM" | "ANALYZE" | "CLUSTER" | "REINDEX" | "CHECKPOINT" | "SECURITY" | "REASSIGN"
+        | "IMPORT" => st(Ddl),
+        _ => of(w, false),
+    }
 }
 
 fn statement(kind: Kind, verb: &str, danger: Option<Danger>, implicit_commit: bool) -> Statement {
@@ -193,25 +273,41 @@ fn of(w: &[&str], mysql: bool) -> Statement {
 }
 
 /// MySQL `SET`: session settings are reads, except the ones that lift read-only mode,
-/// end transactions or change the server.
+/// change how the server reads quotes, end transactions or change the server. One
+/// assignment of a list decides for all of it.
 fn set(w: &[&str]) -> Statement {
-    let names: Vec<&str> = w.iter().map(|x| x.trim_start_matches('@')).collect();
+    let names: Vec<&str> = w
+        .iter()
+        .map(|x| x.trim_start_matches('@').trim_matches(['`', '"']))
+        .collect();
     let has = |k: &str| names.contains(&k);
     let verb = "SET";
-    if has("AUTOCOMMIT") {
-        return statement(Kind::Transaction, verb, None, true);
-    }
+    let commits = has("AUTOCOMMIT");
     if names.get(1) == Some(&"PASSWORD") {
         return statement(Kind::Ddl, verb, None, true);
     }
+    if has("GLOBAL") || has("PERSIST") || has("PERSIST_ONLY") {
+        return statement(Kind::Ddl, verb, None, commits);
+    }
+    // `sql_mode` and the client's character set decide where strings end: text checked
+    // under the old ones would run under the new.
     if has("TRANSACTION_READ_ONLY")
         || has("TX_READ_ONLY")
         || names.windows(2).any(|p| p == ["READ", "WRITE"])
+        || has("SQL_MODE")
+        || unsafe_charset(&names)
     {
-        return statement(Kind::Write, verb, None, false);
+        return statement(Kind::Write, verb, None, commits);
     }
-    if has("GLOBAL") || has("PERSIST") || has("PERSIST_ONLY") {
-        return statement(Kind::Ddl, verb, None, false);
+    // MariaDB's `SET STATEMENT var = x FOR <statement>` does what its statement does.
+    if names.get(1) == Some(&"STATEMENT") {
+        return match w.iter().position(|x| *x == "FOR") {
+            Some(i) => of(&w[i + 1..], true),
+            None => statement(Kind::Write, verb, None, false),
+        };
+    }
+    if commits {
+        return statement(Kind::Transaction, verb, None, true);
     }
     if names.get(1) == Some(&"TRANSACTION") {
         return statement(Kind::Transaction, verb, None, false);
@@ -219,9 +315,26 @@ fn set(w: &[&str]) -> Statement {
     statement(Kind::Read, verb, None, false)
 }
 
-/// The words outside strings, quoted names and comments, upper case, each with its
-/// parenthesis depth. MySQL `/*! … */` comments are code; `/*+ … */` hints are not.
-fn words(text: &str, mysql: bool) -> Vec<(String, u32)> {
+/// A `SET NAMES`, `SET CHARACTER SET` or `character_set_client` that picks a client
+/// character set other than these. In some others (GBK, SJIS, Big5) a multi-byte
+/// character can end in the byte of `\`, so the server ends a string the lexer here
+/// reads on; a quoted or unknown name counts as one of them.
+fn unsafe_charset(names: &[&str]) -> bool {
+    names.iter().enumerate().any(|(i, n)| {
+        let named = matches!(*n, "NAMES" | "CHARSET" | "CHARACTER_SET_CLIENT")
+            || (*n == "SET" && i > 0 && names[i - 1] == "CHARACTER");
+        named
+            && !matches!(
+                names.get(i + 1).copied(),
+                Some("UTF8MB4" | "UTF8MB3" | "UTF8" | "LATIN1" | "ASCII" | "BINARY")
+            )
+    })
+}
+
+/// The words outside strings and comments, upper case, each with its parenthesis
+/// depth. MySQL's quoted names are words with their quotes, so they match no keyword.
+/// MySQL `/*! … */` and MariaDB `/*M! … */` comments are code; `/*+ … */` hints are not.
+fn words(text: &str, mysql: bool, pg: bool, lexing: Lexing) -> Vec<(String, u32)> {
     let b = text.as_bytes();
     let ident = |c: u8| {
         c.is_ascii_alphanumeric()
@@ -235,6 +348,10 @@ fn words(text: &str, mysql: bool) -> Vec<(String, u32)> {
     let mut i = 0;
     while i < b.len() {
         let next = b.get(i + 1).copied();
+        if pg && let Some((end, _)) = crate::split::pg_skip(text, i) {
+            i = end;
+            continue;
+        }
         i = match b[i] {
             b'(' => {
                 depth += 1;
@@ -244,8 +361,9 @@ fn words(text: &str, mysql: bool) -> Vec<(String, u32)> {
                 depth = depth.saturating_sub(1);
                 i + 1
             }
-            b'\'' | b'"' => quoted_end(b, i, mysql),
-            b'`' if mysql => quoted_end(b, i, false),
+            b'"' if mysql && lexing.ansi_quotes => quoted_name(text, i, depth, &mut out),
+            b'`' if mysql => quoted_name(text, i, depth, &mut out),
+            q @ (b'\'' | b'"') => quoted_end(b, i, mysql && lexing.escapes(q)),
             b'#' if mysql => line_end(b, i),
             b'-' if next == Some(b'-')
                 && (!mysql
@@ -254,15 +372,13 @@ fn words(text: &str, mysql: bool) -> Vec<(String, u32)> {
             {
                 line_end(b, i)
             }
-            b'/' if next == Some(b'*') => {
-                if mysql && b.get(i + 2) == Some(&b'!') {
+            b'/' if next == Some(b'*') => match executable_opener(b, i).filter(|_| mysql) {
+                Some(n) => {
                     executable = true;
-                    let digits = b[i + 3..].iter().take_while(|c| c.is_ascii_digit()).count();
-                    i + 3 + digits
-                } else {
-                    block_comment_end(b, i)
+                    i + n
                 }
-            }
+                None => block_comment_end(b, i),
+            },
             b'*' if executable && next == Some(b'/') => {
                 executable = false;
                 i + 2
@@ -274,7 +390,11 @@ fn words(text: &str, mysql: bool) -> Vec<(String, u32)> {
                     .map_or(b.len(), |n| i + n);
                 let word = text[i..end].to_ascii_uppercase();
                 // Oracle `q'[…]'` and `nq'[…]'` strings.
-                if !mysql && b.get(end) == Some(&b'\'') && matches!(word.as_str(), "Q" | "NQ") {
+                if !mysql
+                    && !pg
+                    && b.get(end) == Some(&b'\'')
+                    && matches!(word.as_str(), "Q" | "NQ")
+                {
                     q_quote_end(text, end - 1)
                 } else {
                     out.push((word, depth));
@@ -285,6 +405,13 @@ fn words(text: &str, mysql: bool) -> Vec<(String, u32)> {
         };
     }
     out
+}
+
+/// Pushes the quoted name at `i`, quotes kept; its end.
+fn quoted_name(text: &str, i: usize, depth: u32, out: &mut Vec<(String, u32)>) -> usize {
+    let end = quoted_end(text.as_bytes(), i, false);
+    out.push((text[i..end].to_ascii_uppercase(), depth));
+    end
 }
 
 #[cfg(test)]
@@ -318,7 +445,8 @@ mod tests {
             "USE shop",
             "SET @x = 1",
             "SET NAMES utf8mb4",
-            "SET SESSION sql_mode = ''",
+            "SET NAMES latin1 COLLATE latin1_bin",
+            "SET @mode = 'sql_mode'",
             "VALUES ROW(1, 2)",
             "TABLE t",
             "(SELECT 1) UNION (SELECT 2)",
@@ -557,6 +685,67 @@ mod tests {
     }
 
     #[test]
+    fn setting_sql_mode_or_the_client_charset_is_a_write() {
+        for sql in [
+            "SET sql_mode = 'NO_BACKSLASH_ESCAPES'",
+            "SET SESSION sql_mode = ''",
+            "set @@sql_mode = 'ANSI_QUOTES'",
+            "SET @@SESSION.sql_mode = 'ANSI'",
+            "SET LOCAL sql_mode := ''",
+            "SET @@`sql_mode` = ''",
+            "SET @x = 1, sql_mode = ''",
+            "SET autocommit = 0, sql_mode = ''",
+            "SET autocommit = 0, transaction_read_only = 0",
+            "/*!40101 SET sql_mode = '' */",
+            "/*M!100100 SET sql_mode = '' */",
+            "SET STATEMENT sql_mode = '' FOR SELECT 1",
+            "SET NAMES gbk",
+            "SET NAMES 'sjis'",
+            "SET CHARACTER SET big5",
+            "SET CHARSET cp932",
+            "SET character_set_client = gbk",
+            "SET @@session.character_set_client = @c",
+        ] {
+            assert!(my(sql).changes(), "{sql}");
+        }
+        assert_eq!(kind("SET GLOBAL sql_mode = ''"), Kind::Ddl);
+        let ansi = Lexing::of("ANSI_QUOTES");
+        assert!(classify_in("SET \"sql_mode\" = ''", Engine::Mysql, ansi).changes());
+    }
+
+    #[test]
+    fn set_statement_does_what_its_statement_does() {
+        assert_eq!(
+            kind("SET STATEMENT max_statement_time = 1 FOR SELECT 1"),
+            Kind::Read
+        );
+        assert_eq!(
+            kind("SET STATEMENT max_statement_time = 1 FOR DELETE FROM t"),
+            Kind::Write
+        );
+    }
+
+    #[test]
+    fn strings_end_where_the_sessions_mode_ends_them() {
+        let no_escapes = Lexing::of("NO_BACKSLASH_ESCAPES");
+        let text = "SELECT 'a\\' INTO OUTFILE '/tmp/x' -- '";
+        assert_eq!(kind(text), Kind::Read);
+        assert_eq!(
+            classify_in(text, Engine::Mysql, no_escapes).kind,
+            Kind::Write
+        );
+        let ansi = Lexing::of("ANSI_QUOTES");
+        let text = "SELECT \"a\\\" INTO OUTFILE '/tmp/x' -- \"";
+        assert_eq!(kind(text), Kind::Read);
+        assert_eq!(classify_in(text, Engine::Mysql, ansi).kind, Kind::Write);
+        // Executable comments are code on MariaDB too.
+        assert_eq!(
+            my("UPDATE t SET a = 1 /*M!100100 WHERE id = 1 */").danger,
+            None
+        );
+    }
+
+    #[test]
     fn writes_change_and_reads_do_not() {
         assert!(my("INSERT INTO t VALUES (1)").changes());
         assert!(my("DROP TABLE t").changes());
@@ -564,5 +753,45 @@ mod tests {
         assert!(!my("SELECT 1").changes());
         assert!(!my("COMMIT").changes());
         assert!(!my("LOCK TABLES t READ").changes());
+    }
+
+    #[test]
+    fn postgres_statements() {
+        let pg = |t: &str| classify(t, Engine::Postgres);
+        for (sql, kind) in [
+            ("SELECT 1", Kind::Read),
+            ("SET search_path TO app", Kind::Read),
+            ("SHOW work_mem", Kind::Read),
+            ("EXPLAIN SELECT 1", Kind::Read),
+            ("EXPLAIN (ANALYZE, BUFFERS) DELETE FROM t", Kind::Write),
+            ("EXPLAIN ANALYZE UPDATE t SET a = 1", Kind::Write),
+            ("DO $$ BEGIN DELETE FROM t; END $$", Kind::Write),
+            ("SET default_transaction_read_only = off", Kind::Write),
+            (
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+                Kind::Write,
+            ),
+            ("RESET ALL", Kind::Write),
+            ("RESET search_path", Kind::Read),
+            ("SELECT * INTO copy FROM t", Kind::Ddl),
+            ("COPY t TO STDOUT", Kind::Read),
+            ("COPY t FROM STDIN", Kind::Write),
+            ("BEGIN", Kind::Transaction),
+            ("END", Kind::Transaction),
+            ("VACUUM t", Kind::Ddl),
+            ("SELECT $$ ; DROP TABLE t $$", Kind::Read),
+            ("SELECT E'\\' DELETE'", Kind::Read),
+        ] {
+            assert_eq!(pg(sql).kind, kind, "{sql}");
+        }
+        let create = pg("CREATE TABLE t (a int)");
+        assert_eq!(create.kind, Kind::Ddl);
+        assert!(!create.implicit_commit);
+        let drop = pg("DROP TABLE t");
+        assert_eq!(drop.danger, Some(Danger::Drop));
+        assert!(!drop.implicit_commit);
+        assert_eq!(pg("TRUNCATE t").danger, Some(Danger::Truncate));
+        assert_eq!(pg("DELETE FROM t").danger, Some(Danger::DeleteWithoutWhere));
+        assert_eq!(pg("UPDATE t SET a = 1 WHERE b = 2").danger, None);
     }
 }

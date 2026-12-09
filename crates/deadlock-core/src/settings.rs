@@ -74,6 +74,16 @@ pub struct Settings {
     /// (JetBrains Mono).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub mono_font: String,
+    /// Things that appear, go or change state move into place; off, they snap.
+    pub animations: bool,
+    /// A mouse wheel notch glides to its target; off, it jumps.
+    pub smooth_scroll: bool,
+    /// Draw at the display's rate while the system saves power; off keeps the 30
+    /// frames a second the UI kit drops to. Read when a window opens.
+    pub full_speed_on_power_saver: bool,
+    /// The one-time note about those 30 frames a second was shown.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub power_saver_noted: bool,
     pub indent: Indent,
     pub keyword_case: KeywordCase,
     pub wrap: bool,
@@ -93,6 +103,28 @@ pub struct Settings {
     /// Key bindings that differ from the defaults: action id → keystrokes
     /// (`ctrl-shift-n`).
     pub shortcuts: BTreeMap<String, String>,
+    /// The server the phone app connects to.
+    pub remote: Remote,
+}
+
+/// Phone access: where the remote server listens, if at all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Remote {
+    pub enabled: bool,
+    /// This computer's VPN address; empty until the user types one.
+    pub address: String,
+    pub port: u16,
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            address: String::new(),
+            port: 47600,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -103,6 +135,10 @@ impl Default for Settings {
             editor_size: 13,
             ui_font: String::new(),
             mono_font: String::new(),
+            animations: true,
+            smooth_scroll: true,
+            full_speed_on_power_saver: false,
+            power_saver_noted: false,
             indent: Indent::Two,
             keyword_case: KeywordCase::Lower,
             wrap: false,
@@ -114,6 +150,7 @@ impl Default for Settings {
             ask_dangerous: true,
             keep_history: true,
             shortcuts: BTreeMap::new(),
+            remote: Remote::default(),
         }
     }
 }
@@ -237,6 +274,10 @@ mod tests {
             editor_size: 16,
             ui_font: "DejaVu Sans".into(),
             mono_font: "Fira Code".into(),
+            animations: false,
+            smooth_scroll: false,
+            full_speed_on_power_saver: true,
+            power_saver_noted: true,
             indent: Indent::Tab,
             keyword_case: KeywordCase::Keep,
             wrap: true,
@@ -248,6 +289,11 @@ mod tests {
             ask_dangerous: false,
             keep_history: false,
             shortcuts: BTreeMap::new(),
+            remote: Remote {
+                enabled: true,
+                address: "100.64.0.5".into(),
+                port: 47601,
+            },
         };
         s.shortcuts
             .insert("open-console".into(), "ctrl-alt-c".into());
@@ -256,6 +302,18 @@ mod tests {
         std::fs::write(&path, "ui_size = 99\npage_size = 7\neditor_size = 15\n").unwrap();
         let s = Settings::load(&path).unwrap();
         assert_eq!((s.ui_size, s.page_size, s.editor_size), (13, 500, 13));
+    }
+
+    #[test]
+    fn a_file_without_remote_keys_keeps_phone_access_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "theme = \"dark\"\nwrap = true\n").unwrap();
+        assert_eq!(Settings::load(&path).unwrap().remote, Remote::default());
+        std::fs::write(&path, "[remote]\nenabled = true\n").unwrap();
+        let remote = Settings::load(&path).unwrap().remote;
+        assert!(remote.enabled);
+        assert_eq!((remote.address.as_str(), remote.port), ("", 47600));
     }
 
     #[test]
@@ -273,6 +331,21 @@ mod tests {
         );
         std::fs::write(&path, "theme = \"purple\"\n").unwrap();
         assert!(Settings::load(&path).is_err());
+    }
+
+    #[test]
+    fn motion_is_on_unless_the_file_turns_it_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "theme = \"dark\"\n").unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert!(s.animations && s.smooth_scroll);
+        std::fs::write(&path, "animations = false\n").unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert!(!s.animations && s.smooth_scroll);
+        std::fs::write(&path, "smooth_scroll = false\n").unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert!(s.animations && !s.smooth_scroll);
     }
 
     #[test]

@@ -404,6 +404,8 @@ pub async fn run(
     let info = &job.info;
     let dialect = if info.oracle {
         Dialect::Oracle
+    } else if info.postgres {
+        Dialect::Postgres
     } else {
         Dialect::Mysql {
             backslash_escapes: info.backslash_escapes,
@@ -415,6 +417,8 @@ pub async fn run(
             "ALTER SESSION SET CURRENT_SCHEMA = {}",
             info.ident(&job.table.database)
         )
+    } else if info.postgres {
+        format!("SET search_path TO {}", info.ident(&job.table.database))
     } else {
         format!("USE {}", info.ident(&job.table.database))
     };
@@ -455,6 +459,11 @@ pub async fn run(
             }
             let rows: Vec<Row> = batch.iter().map(|(_, r)| r.clone()).collect();
             let statements = inserts(&spec, &columns, &rows)?;
+            // A failed statement fails PostgreSQL's whole block: a savepoint per batch
+            // lets the rows be tried one by one after it.
+            if dialect == Dialect::Postgres {
+                exec(&*driver, "SAVEPOINT deadlock_import").await?;
+            }
             let sent = match dialect {
                 // One round trip for the batch: Oracle runs a block of single-row
                 // INSERTs, which is all or nothing like MySQL's multi-row one.
@@ -465,7 +474,7 @@ pub async fn run(
                     )
                     .await
                 }
-                Dialect::Mysql { .. } => {
+                Dialect::Mysql { .. } | Dialect::Postgres => {
                     let mut r = Ok(());
                     for s in &statements {
                         r = exec(&*driver, s).await;
@@ -477,6 +486,9 @@ pub async fn run(
                 }
             };
             if let Err(e) = sent {
+                if dialect == Dialect::Postgres {
+                    exec(&*driver, "ROLLBACK TO SAVEPOINT deadlock_import").await?;
+                }
                 // Find the row: each one again on its own until one fails.
                 for (n, row) in &batch {
                     let one = inserts(&spec, &columns, std::slice::from_ref(row))?;

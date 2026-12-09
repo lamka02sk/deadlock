@@ -1,0 +1,56 @@
+{
+  "id": 82,
+  "method": "structure.preview",
+  "params": {
+    "session": 2,
+    "schema": "deadlock",
+    "action": {
+      "kind": "create_table",
+      "table": {
+        "name": "lines",
+        "columns": [
+          {
+            "name": "id",
+            "data_type": "int",
+            "length": "",
+            "nullable": false,
+            "default": "",
+            "auto_increment": true,
+            "comment": "",
+            "position": "last",
+            "on_update": false,
+            "collation": null,
+            "generated": null,
+            "invisible": false,
+            "srid": null,
+            "check": null
+          },
+          {
+            "name": "note",
+            "data_type": "varchar",
+            "length": "40",
+            "nullable": true,
+            "default": "none",
+            "auto_increment": false,
+            "comment": "free text",
+            "position": {
+              "after": "status"
+            },
+            "on_update": false,
+            "collation": "utf8mb4_bin",
+            "generated": null,
+            "invisible": false,
+            "srid": null,
+            "check": null
+          }
+        ],
+        "primary_key": [
+          "id"
+        ],
+        "engine": "InnoDB",
+        "collation": null,
+        "comment": "order lines"
+      }
+    }
+  }
+}

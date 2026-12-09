@@ -1,0 +1,7 @@
+{
+  "id": 42,
+  "error": {
+    "code": "stale",
+    "message": "the file changed on the desktop since it was read"
+  }
+}

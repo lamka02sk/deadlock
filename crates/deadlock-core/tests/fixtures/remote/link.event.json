@@ -1,0 +1,8 @@
+{
+  "event": "link",
+  "params": {
+    "session": 2,
+    "state": "lost",
+    "message": "database 127.0.0.1:3306: connection refused"
+  }
+}

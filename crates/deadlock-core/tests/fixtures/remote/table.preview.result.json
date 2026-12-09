@@ -1,0 +1,19 @@
+{
+  "id": 26,
+  "result": {
+    "statements": [
+      {
+        "kind": "update",
+        "sql": "update `shop`.`orders` set `note` = 'rush order', `flags` = NULL where `id` = 13"
+      },
+      {
+        "kind": "delete",
+        "sql": "delete from `shop`.`orders` where `id` = 4"
+      },
+      {
+        "kind": "insert",
+        "sql": "insert into `shop`.`orders` (`note`, `flags`) values ('new', 0x0A0B)"
+      }
+    ]
+  }
+}

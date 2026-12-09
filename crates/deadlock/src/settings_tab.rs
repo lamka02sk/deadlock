@@ -1,7 +1,8 @@
 //! The Settings tab from the design's `Settings` artboard: Project (this project's name,
 //! color, pattern, connections and Delete project), General (appearance, editor, results, safety and the first
-//! shortcuts) and Shortcuts (every binding). Each change is saved and applied at once.
+//! shortcuts), Shortcuts (every binding) and Remote (phone access, paired phones). Each change is saved and applied at once.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use deadlock_core::connection::{ConnectionConfig, Engine, Environment};
@@ -87,6 +88,8 @@ pub(crate) enum Section {
     Project,
     General,
     Shortcuts,
+    /// Phone access and the paired phones.
+    Remote,
 }
 
 /// The General section shows this many shortcuts; the rest are in Shortcuts.
@@ -110,8 +113,14 @@ pub struct SettingsTab {
     keywords: Choice,
     page_size: Choice,
     null_text: Entity<InputState>,
+    /// The remote server's address and port, applied on Enter or when focus leaves.
+    remote_address: Entity<InputState>,
+    remote_port: Entity<InputState>,
     /// Filters every section's settings and shortcuts at once while it holds text.
     search: Entity<InputState>,
+    /// The section last drawn, and when it changed, for the body's fade.
+    shown: Option<Section>,
+    switched: Option<crate::motion::Recent<()>>,
     capture: Option<Capture>,
     /// Held while a shortcut is captured.
     focus: gpui_kit::FocusHandle,
@@ -260,6 +269,39 @@ impl SettingsTab {
                 settings::update(cx, |s| s.null_text = text);
             }
         }));
+        let remote_address = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("VPN address, e.g. 100.64.0.5")
+                .default_value(s.remote.address.clone())
+        });
+        // Not per keystroke: each change restarts the server.
+        subs.push(
+            cx.subscribe(&remote_address, |_, input, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let text = input.read(cx).value().trim().to_owned();
+                    settings::update(cx, |s| s.remote.address = text);
+                }
+            }),
+        );
+        let remote_port =
+            cx.new(|cx| InputState::new(window, cx).default_value(s.remote.port.to_string()));
+        subs.push(cx.subscribe_in(
+            &remote_port,
+            window,
+            |_, input, e: &InputEvent, window, cx| {
+                if !matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    return;
+                }
+                match input.read(cx).value().trim().parse::<u16>() {
+                    Ok(port) if port != 0 => settings::update(cx, |s| s.remote.port = port),
+                    // Not a port: the saved one comes back.
+                    _ => {
+                        let saved = get(cx).remote.port.to_string();
+                        input.update(cx, |i, cx| i.set_value(saved, window, cx));
+                    }
+                }
+            },
+        ));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
         subs.push(cx.subscribe(&search, |_, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
@@ -290,7 +332,11 @@ impl SettingsTab {
             keywords,
             page_size,
             null_text,
+            remote_address,
+            remote_port,
             search,
+            shown: None,
+            switched: None,
             capture: None,
             root,
             shell,
@@ -1211,6 +1257,30 @@ impl SettingsTab {
                         .child(Select::new(&self.mono_font).h(row_height())),
                 )
                 .into_any_element(),
+                labeled(
+                    "Animations",
+                    Some(
+                        "Dialogs, menus, panels and rows move into place. Off, or when \
+                         the system asks for reduced motion, they snap."
+                            .into(),
+                    ),
+                    None,
+                    &p,
+                )
+                .child(checkbox("animations", s.animations, |s, v| {
+                    s.animations = v
+                }))
+                .into_any_element(),
+                labeled(
+                    "Smooth scrolling",
+                    Some("A mouse wheel notch glides instead of jumping.".into()),
+                    None,
+                    &p,
+                )
+                .child(checkbox("smooth-scroll", s.smooth_scroll, |s, v| {
+                    s.smooth_scroll = v
+                }))
+                .into_any_element(),
             ],
         );
         let editor = fieldset(
@@ -1433,6 +1503,181 @@ impl SettingsTab {
     }
 }
 
+impl SettingsTab {
+    fn revoke(&mut self, id: String, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = crate::dialog::ask(
+            window,
+            cx,
+            crate::dialog::Ask::new(format!("Revoke {name}?"), &["Revoke", "Cancel"])
+                .text("The phone is disconnected now and must be paired again to connect.")
+                .danger(true),
+        );
+        cx.spawn(async move |_, cx| {
+            if answer.await == Some(0) {
+                cx.update(|cx| crate::remote::revoke(id, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The Remote section: phone access, pairing and the paired phones.
+    fn remote(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use crate::remote::{Remote, Status};
+        let p = *cx.global::<Palette>();
+        let s = get(cx).clone();
+        let input = |state: &Entity<InputState>, w: f32| {
+            div()
+                .w(px(w))
+                .child(gpui_kit::Styled::h(Input::new(state), row_height()))
+        };
+        let state = cx.try_global::<Remote>();
+        let status = state.map_or(Status::Off, |r| r.status.clone());
+        let (status_text, status_color) = match &status {
+            Status::Off => ("Off".to_owned(), p.tx2),
+            Status::Listening(at) => (format!("Listening on {at}"), p.tx2),
+            Status::Failed(e) => (e.clone(), p.danger),
+        };
+        let access = fieldset(
+            "Phone access",
+            vec![
+                labeled("Let paired phones connect", None, None, &p)
+                    .child(checkbox("remote-enabled", s.remote.enabled, |s, v| {
+                        s.remote.enabled = v;
+                    }))
+                    .into_any_element(),
+                labeled(
+                    "Address",
+                    Some(
+                        "Phones reach this computer through your VPN (Tailscale, NetBird). \
+                         The address must be this computer's address on it."
+                            .into(),
+                    ),
+                    None,
+                    &p,
+                )
+                .child(input(&self.remote_address, 240.))
+                .into_any_element(),
+                labeled("Port", None, None, &p)
+                    .child(input(&self.remote_port, 100.))
+                    .into_any_element(),
+                labeled("Status", None, None, &p)
+                    .border_b_0()
+                    .child(div().text_color(status_color).child(status_text))
+                    .into_any_element(),
+            ]
+            .into_iter()
+            .chain(not_vpn(&s.remote.address).then(|| {
+                div()
+                    .pb(px(8.))
+                    .child(crate::ui::warning_band(
+                        div().child(
+                            "This does not look like a VPN address. Without a VPN the \
+                             phone's traffic, including passwords it sends, is not encrypted.",
+                        ),
+                        &p,
+                    ))
+                    .into_any_element()
+            }))
+            .collect(),
+        );
+        let listening = matches!(status, Status::Listening(_));
+        let code = state.and_then(|r| r.code.as_ref()).map(|c| c.text.clone());
+        let pair_help = match (&code, listening) {
+            (Some(_), _) => "Type this code on the phone. It works once, for 2 minutes.",
+            (None, true) => "Shows a code to type on the phone.",
+            (None, false) => "Turn on phone access first.",
+        };
+        let pair = labeled("Pair a new phone", Some(pair_help.into()), None, &p)
+            .when_some(code, |d, code| {
+                d.child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(code),
+                )
+            })
+            .child(
+                small_button("remote-pair", "Pair a device".into(), &p)
+                    .when(!listening, |b| b.text_color(p.tx3).cursor_default())
+                    .when(listening, |b| {
+                        b.clickable(|_, _, cx| crate::remote::pair(cx))
+                    }),
+            );
+        let devices = crate::remote::server(cx).map(deadlock_core::remote::Server::devices);
+        let empty = match &devices {
+            None => Some("Turn on phone access to see the paired phones."),
+            Some(list) if list.is_empty() => Some("No phone is paired."),
+            Some(_) => None,
+        };
+        let empty = empty.map(|text| row(&p).text_color(p.tx3).child(text));
+        let rows = devices.into_iter().flatten().map(|d| {
+            let paired =
+                chrono::DateTime::from_timestamp(i64::try_from(d.paired_at).unwrap_or(0), 0)
+                    .map(|t| {
+                        t.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+            let (id, name) = (d.id.clone(), d.name.clone());
+            row(&p)
+                .child(
+                    div()
+                        .flex_grow(1.)
+                        .flex_basis(px(260.))
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(d.name),
+                        )
+                        .child(
+                            div()
+                                .text_size(small_size())
+                                .text_color(p.tx3)
+                                .child(format!("Paired {paired}")),
+                        ),
+                )
+                .child(
+                    small_button(
+                        SharedString::from(format!("remote-revoke-{}", d.id)),
+                        "Revoke".into(),
+                        &p,
+                    )
+                    .text_color(p.danger)
+                    .clickable(cx.listener(move |this, _, window, cx| {
+                        this.revoke(id.clone(), name.clone(), window, cx);
+                    })),
+                )
+        });
+        let mut all: Vec<gpui_kit::Div> = std::iter::once(pair).chain(empty).chain(rows).collect();
+        if let Some(last) = all.pop() {
+            all.push(last.border_b_0());
+        }
+        let error = state
+            .and_then(|r| r.error.clone())
+            .map(|e| crate::ui::warning_band(div().child(e), &p).into_any_element());
+        error
+            .into_iter()
+            .chain([
+                access.into_any_element(),
+                fieldset(
+                    "Paired devices",
+                    all.into_iter().map(IntoElement::into_any_element).collect(),
+                )
+                .into_any_element(),
+            ])
+            .collect()
+    }
+}
+
 impl Render for SettingsTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync(window, cx);
@@ -1444,6 +1689,12 @@ impl Render for SettingsTab {
         );
         let query = self.search.read(cx).value().trim().to_lowercase();
         let searching = !query.is_empty();
+        if self.shown != Some(self.section) {
+            if self.shown.is_some() {
+                crate::motion::Recent::mark(&mut self.switched, ());
+            }
+            self.shown = Some(self.section);
+        }
         let nav_item =
             |id: &'static str, label: SharedString, s: Section, cx: &mut Context<Self>| {
                 let on = self.section == s && !searching;
@@ -1502,6 +1753,12 @@ impl Render for SettingsTab {
                 Section::Shortcuts,
                 cx,
             ))
+            .child(nav_item(
+                "settings-remote",
+                "Remote".into(),
+                Section::Remote,
+                cx,
+            ))
             .child(
                 div()
                     .mt(px(16.))
@@ -1527,12 +1784,14 @@ impl Render for SettingsTab {
             let mut all = self.project(cx);
             all.extend(general);
             all.extend(shortcuts);
+            all.extend(self.remote(cx));
             all
         } else {
             match self.section {
                 Section::Project => self.project(cx),
                 Section::General => self.general(cx),
                 Section::Shortcuts => self.shortcuts(cx),
+                Section::Remote => self.remote(cx),
             }
         };
         SEARCH.set((Vec::new(), 0));
@@ -1575,37 +1834,86 @@ impl Render for SettingsTab {
                     .min_w_0()
                     .h_full()
                     .overflow_y_scroll()
-                    .child(
-                        div().pt(px(24.)).px(px(32.)).pb(px(32.)).child(
-                            div()
-                                .max_w(px(720.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(28.))
-                                .line_height(relative(1.4))
-                                .child(
-                                    div()
-                                        .text_size(px(20.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .line_height(relative(1.2))
-                                        .child(match self.section {
-                                            _ if searching => "Search".into(),
-                                            Section::Project => project_name,
-                                            Section::General => "Settings".into(),
-                                            Section::Shortcuts => "Shortcuts".into(),
-                                        }),
-                                )
-                                .children(error)
-                                .children(body),
-                        ),
-                    ),
+                    .child(div().pt(px(24.)).px(px(32.)).pb(px(32.)).child({
+                        let page = div()
+                            .max_w(px(720.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(28.))
+                            .line_height(relative(1.4))
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .line_height(relative(1.2))
+                                    .child(match self.section {
+                                        _ if searching => "Search".into(),
+                                        Section::Project => project_name,
+                                        Section::General => "Settings".into(),
+                                        Section::Shortcuts => "Shortcuts".into(),
+                                        Section::Remote => "Remote".into(),
+                                    }),
+                            )
+                            .children(error)
+                            .children(body);
+                        match crate::motion::Recent::serial(
+                            self.switched.as_ref(),
+                            crate::motion::QUICK,
+                            |_| true,
+                        ) {
+                            Some(serial) => crate::motion::switch_in(page, ("section", serial))
+                                .into_any_element(),
+                            None => page.into_any_element(),
+                        }
+                    })),
             )
+    }
+}
+
+/// Whether `address` is an IP that is neither this computer's own nor a VPN's: not
+/// loopback, not in `100.64.0.0/10` (Tailscale, NetBird) and not in Tailscale's
+/// `fd7a:115c:a1e0::/48`. Text that is no IP is the status line's to explain.
+fn not_vpn(address: &str) -> bool {
+    match address.trim().parse::<IpAddr>() {
+        Ok(IpAddr::V4(a)) => {
+            let [first, second, ..] = a.octets();
+            !a.is_loopback() && !(first == 100 && second & 0xc0 == 64)
+        }
+        Ok(IpAddr::V6(a)) => !a.is_loopback() && a.segments()[..3] != [0xfd7a, 0x115c, 0xa1e0],
+        Err(_) => false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_loopback_and_vpn_addresses_pass_without_a_warning() {
+        for vpn in [
+            "127.0.0.1",
+            "::1",
+            "100.64.0.1",
+            "100.101.102.103",
+            "100.127.255.254",
+            " fd7a:115c:a1e0::1 ",
+            "",
+            "not an address",
+        ] {
+            assert!(!not_vpn(vpn), "{vpn}");
+        }
+        for open in [
+            "192.168.1.10",
+            "10.0.0.5",
+            "100.63.255.255",
+            "100.128.0.1",
+            "8.8.8.8",
+            "fd7a:115c:a1e1::1",
+            "2001:db8::1",
+        ] {
+            assert!(not_vpn(open), "{open}");
+        }
+    }
 
     #[test]
     fn addresses_leave_out_a_redis_or_blank_user() {

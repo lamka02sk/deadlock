@@ -2,6 +2,7 @@
 //! Scrolls itself for 5 s and prints frame intervals, then hands control to the keyboard.
 //! `-- <n>` adds `n` block widgets (the editor patch), 120 px each, one every
 //! 10 lines from the top, so the scripted scroll passes through them.
+//! `-- type` types one character per frame at the caret instead of scrolling (typing cost).
 
 #[path = "support/frames.rs"]
 mod frames;
@@ -31,12 +32,17 @@ fn sql() -> String {
 struct Spike {
     editor: Entity<EditorState>,
     frames: frames::FrameStats,
+    typing: bool,
 }
 
 impl Render for Spike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.frames.tick() {
-            self.editor.update(cx, |e, cx| e.scroll_by_y_f64(-90., cx));
+            if self.typing {
+                self.editor.update(cx, |e, cx| e.insert("x", window, cx));
+            } else {
+                self.editor.update(cx, |e, cx| e.scroll_by_y_f64(-90., cx));
+            }
             window.request_animation_frame();
         }
         let p = cx.global::<Palette>();
@@ -63,10 +69,9 @@ fn main() {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 theme::follow_system(window, cx);
                 window.set_window_title("spike_editor: 50k lines");
-                let blocks: usize = std::env::args()
-                    .nth(1)
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(0);
+                let arg = std::env::args().nth(1);
+                let typing = arg.as_deref() == Some("type");
+                let blocks: usize = arg.and_then(|n| n.parse().ok()).unwrap_or(0);
                 let editor = cx.new(|cx| {
                     let mut editor = EditorState::new(window, cx)
                         .language("sql")
@@ -96,9 +101,15 @@ fn main() {
                 });
                 let focus = editor.focus_handle(cx);
                 window.defer(cx, move |window, cx| focus.focus(window, cx));
+                let label = if typing {
+                    "spike_editor type"
+                } else {
+                    "spike_editor"
+                };
                 cx.new(|_| Spike {
                     editor,
-                    frames: frames::FrameStats::new("spike_editor", Duration::from_secs(5)),
+                    frames: frames::FrameStats::new(label, Duration::from_secs(5)),
+                    typing,
                 })
             })
             .expect("open window");

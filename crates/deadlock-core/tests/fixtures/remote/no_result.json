@@ -1,0 +1,7 @@
+{
+  "id": 42,
+  "error": {
+    "code": "no_result",
+    "message": "no such query result"
+  }
+}

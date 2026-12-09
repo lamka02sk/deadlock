@@ -1,0 +1,10 @@
+{
+  "id": 7,
+  "method": "session.open",
+  "params": {
+    "project": "/home/me/shop",
+    "connection": "shop_prod",
+    "password": "hunter2",
+    "ssh_secret": "key passphrase"
+  }
+}

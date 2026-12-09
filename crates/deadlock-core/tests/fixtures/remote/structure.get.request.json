@@ -1,0 +1,9 @@
+{
+  "id": 66,
+  "method": "structure.get",
+  "params": {
+    "session": 2,
+    "schema": "deadlock",
+    "table": "orders"
+  }
+}

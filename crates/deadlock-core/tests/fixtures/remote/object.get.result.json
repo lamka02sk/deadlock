@@ -1,0 +1,38 @@
+{
+  "id": 85,
+  "result": {
+    "object": {
+      "schema": "shop",
+      "name": "order_totals",
+      "kind": "view"
+    },
+    "flavor": "mysql",
+    "props": {
+      "kind": "view",
+      "algorithm": "undefined",
+      "definer": "app@%",
+      "security": "definer",
+      "check": "none",
+      "force": false,
+      "columns": "",
+      "query": "select `o`.`id` AS `id` from `shop`.`orders` `o`"
+    },
+    "source": "CREATE ALGORITHM=UNDEFINED DEFINER=`app`@`%` SQL SECURITY DEFINER VIEW `order_totals` AS select `o`.`id` AS `id` from `shop`.`orders` `o`",
+    "restore": [
+      "CREATE VIEW `shop`.`order_totals` AS select 1"
+    ],
+    "read_only": null,
+    "status": [],
+    "errors": [],
+    "grants": [],
+    "facts": [
+      [
+        "Definer",
+        "app@%"
+      ]
+    ],
+    "siblings": [],
+    "notices": [],
+    "own_schema": false
+  }
+}

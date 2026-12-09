@@ -14,10 +14,17 @@ pub enum Engine {
     Mariadb,
     Oracle,
     Redis,
+    Postgres,
 }
 
 impl Engine {
-    pub const ALL: [Self; 4] = [Self::Mysql, Self::Mariadb, Self::Oracle, Self::Redis];
+    pub const ALL: [Self; 5] = [
+        Self::Mysql,
+        Self::Mariadb,
+        Self::Postgres,
+        Self::Oracle,
+        Self::Redis,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -25,6 +32,7 @@ impl Engine {
             Self::Mariadb => "MariaDB",
             Self::Oracle => "Oracle",
             Self::Redis => "Redis",
+            Self::Postgres => "PostgreSQL",
         }
     }
 
@@ -33,6 +41,7 @@ impl Engine {
             Self::Mysql | Self::Mariadb => 3306,
             Self::Oracle => 1521,
             Self::Redis => 6379,
+            Self::Postgres => 5432,
         }
     }
 }
@@ -97,7 +106,7 @@ impl Encryption {
 }
 
 /// One saved connection. Never holds a password.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionConfig {
     /// Stable within the project; keys the keychain entry. Never changes after creation.
     pub id: String,
@@ -105,7 +114,8 @@ pub struct ConnectionConfig {
     pub engine: Engine,
     pub host: String,
     pub port: u16,
-    /// MySQL and MariaDB: default schema. Oracle: service name. Redis: database index.
+    /// MySQL and MariaDB: default schema. PostgreSQL: the database (empty: the server's
+    /// default for the user). Oracle: service name. Redis: database index.
     // shortcut: one field for three meanings, split if an engine needs two of them.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub database: String,
@@ -239,6 +249,15 @@ impl ConnectionConfig {
                     "mariadb"
                 };
                 (scheme, format!("?ssl-mode={mode}"))
+            }
+            Engine::Postgres => {
+                let mode = match self.encryption {
+                    Encryption::Off => "disable",
+                    Encryption::Prefer => "prefer",
+                    Encryption::Require => "require",
+                    Encryption::VerifyCertificate => "verify-full",
+                };
+                ("postgresql", format!("?sslmode={mode}"))
             }
             Engine::Oracle | Engine::Redis => (if tls { "rediss" } else { "redis" }, String::new()),
         };
@@ -375,6 +394,24 @@ mod tests {
             ..ConnectionConfig::new(Engine::Redis)
         };
         assert_eq!(redis.address(), "rediss://localhost:6379/2");
+        let pg = ConnectionConfig {
+            user: "app".into(),
+            database: "shop".into(),
+            ..ConnectionConfig::new(Engine::Postgres)
+        };
+        assert_eq!(
+            pg.address(),
+            "postgresql://app@localhost:5432/shop?sslmode=prefer"
+        );
+        let verify = ConnectionConfig {
+            encryption: Encryption::VerifyCertificate,
+            database: String::new(),
+            ..pg
+        };
+        assert_eq!(
+            verify.address(),
+            "postgresql://app@localhost:5432?sslmode=verify-full"
+        );
     }
 
     #[test]

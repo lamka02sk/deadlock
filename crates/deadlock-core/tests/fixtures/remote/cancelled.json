@@ -1,0 +1,7 @@
+{
+  "id": 11,
+  "error": {
+    "code": "cancelled",
+    "message": "a newer search replaced this one"
+  }
+}

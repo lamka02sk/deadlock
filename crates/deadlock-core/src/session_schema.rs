@@ -5,7 +5,9 @@ use crate::connection::{ConnectionConfig, Engine};
 use crate::objects::{Flavor, quote_name};
 
 /// The schema a new session of `config` starts in: MySQL / MariaDB `database`, Oracle
-/// the signed-in user, Redis `db<n>`. `None` when MySQL has no default database.
+/// the signed-in user, PostgreSQL `public` (the session reads its real one from
+/// `current_schema()` once it opens), Redis `db<n>`. `None` when MySQL has no default
+/// database.
 pub fn default_schema(config: &ConnectionConfig) -> Option<String> {
     match config.engine {
         Engine::Mysql | Engine::Mariadb => {
@@ -22,11 +24,13 @@ pub fn default_schema(config: &ConnectionConfig) -> Option<String> {
             "db{}",
             config.database.trim().parse::<u32>().unwrap_or(0)
         )),
+        Engine::Postgres => Some("public".into()),
     }
 }
 
 /// The statement that makes `schema` the session's: `USE`, `ALTER SESSION SET
-/// CURRENT_SCHEMA` or Redis `SELECT n` (for a `db<n>` name; `None` otherwise).
+/// CURRENT_SCHEMA`, PostgreSQL `SET search_path` or Redis `SELECT n` (for a `db<n>`
+/// name; `None` otherwise).
 pub fn switch_sql(engine: Engine, schema: &str) -> Option<String> {
     Some(match engine {
         Engine::Mysql | Engine::Mariadb => format!("USE {}", quote_name(Flavor::Mysql, schema)),
@@ -35,6 +39,7 @@ pub fn switch_sql(engine: Engine, schema: &str) -> Option<String> {
             quote_name(Flavor::Oracle, schema)
         ),
         Engine::Redis => format!("SELECT {}", redis_db(schema)?),
+        Engine::Postgres => format!("SET search_path TO \"{}\"", schema.replace('"', "\"\"")),
     })
 }
 
@@ -44,6 +49,7 @@ pub fn switch_verb(engine: Engine) -> &'static str {
         Engine::Mysql | Engine::Mariadb => "USE",
         Engine::Oracle => "ALTER SESSION SET CURRENT_SCHEMA",
         Engine::Redis => "SELECT",
+        Engine::Postgres => "SET search_path",
     }
 }
 
@@ -52,8 +58,9 @@ fn redis_db(schema: &str) -> Option<u32> {
 }
 
 /// The schema `text` switches the session to, when it is a `USE`, an `ALTER SESSION
-/// SET CURRENT_SCHEMA` or a Redis `SELECT n`, as the tree names it (Oracle: a bare
-/// name in upper case; Redis: `db<n>`).
+/// SET CURRENT_SCHEMA`, a PostgreSQL `SET search_path` or a Redis `SELECT n`, as the
+/// tree names it (Oracle: a bare name in upper case; PostgreSQL: the first schema of
+/// the path, a bare name in lower case; Redis: `db<n>`).
 pub fn switched_to(engine: Engine, text: &str) -> Option<String> {
     let mysql = matches!(engine, Engine::Mysql | Engine::Mariadb);
     let rest = skip_comments(text, mysql);
@@ -71,7 +78,54 @@ pub fn switched_to(engine: Engine, text: &str) -> Option<String> {
             let n: u32 = word(rest, "SELECT")?.trim().parse().ok()?;
             Some(format!("db{n}"))
         }
+        Engine::Postgres => search_path(rest),
     }
+}
+
+/// The first schema of a `SET [SESSION] search_path {TO | =} a, b`: `"$user"` is
+/// skipped, `SET LOCAL` (one transaction only) and `DEFAULT` give `None`.
+fn search_path(text: &str) -> Option<String> {
+    let mut rest = word(text, "SET")?;
+    if let Some(r) = word(rest, "SESSION") {
+        rest = r;
+    }
+    let rest = word(rest, "search_path")?.trim_start();
+    let rest = match word(rest, "TO") {
+        Some(r) => r,
+        None => rest.strip_prefix('=')?,
+    };
+    if word(rest, "DEFAULT").is_some() {
+        return None;
+    }
+    split_list(rest).into_iter().find_map(|item| {
+        let item = item.trim();
+        let name = match item.strip_prefix('\'').and_then(|i| i.strip_suffix('\'')) {
+            Some(lit) => lit.replace("''", "'"),
+            None => self::name(item, '"', false)?,
+        };
+        let bare = !item.starts_with(['"', '\'']);
+        let name = if bare { name.to_lowercase() } else { name };
+        (name != "$user").then_some(name)
+    })
+}
+
+/// `a, "b,c", 'd'` split at the commas outside quotes.
+fn split_list(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut quote) = (0, None::<char>);
+    for (i, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, ',') => {
+                out.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&text[start..]);
+    out
 }
 
 /// `text` after leading white space and comments.
@@ -167,6 +221,10 @@ mod tests {
             default_schema(&config(Engine::Redis, "", "")).as_deref(),
             Some("db0")
         );
+        assert_eq!(
+            default_schema(&config(Engine::Postgres, "shop", "app")).as_deref(),
+            Some("public")
+        );
     }
 
     #[test]
@@ -188,6 +246,10 @@ mod tests {
             Some("SELECT 4")
         );
         assert_eq!(switch_sql(Engine::Redis, "keys"), None);
+        assert_eq!(
+            switch_sql(Engine::Postgres, "a\"b").as_deref(),
+            Some("SET search_path TO \"a\"\"b\"")
+        );
     }
 
     #[test]
@@ -212,6 +274,17 @@ mod tests {
         );
         assert_eq!(o("ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY'"), None);
         assert_eq!(o("ALTER SESSION SET CURRENT_SCHEMAS = x"), None);
+        let p = |t| switched_to(Engine::Postgres, t);
+        assert_eq!(p("SET search_path TO app").as_deref(), Some("app"));
+        assert_eq!(p("set search_path = App, public;").as_deref(), Some("app"));
+        assert_eq!(
+            p("SET SESSION search_path TO \"$user\", \"My S\"").as_deref(),
+            Some("My S")
+        );
+        assert_eq!(p("SET search_path TO 'x', public").as_deref(), Some("x"));
+        assert_eq!(p("SET LOCAL search_path TO x"), None);
+        assert_eq!(p("SET search_path TO DEFAULT"), None);
+        assert_eq!(p("SET work_mem = '4MB'"), None);
         let r = |t| switched_to(Engine::Redis, t);
         assert_eq!(r("select 2").as_deref(), Some("db2"));
         assert_eq!(r("SELECT x"), None);
@@ -222,6 +295,8 @@ mod tests {
             (Engine::Oracle, "HR"),
             (Engine::Oracle, "mixed Case"),
             (Engine::Redis, "db7"),
+            (Engine::Postgres, "public"),
+            (Engine::Postgres, "Mixed \"q\""),
         ] {
             let sql = switch_sql(e, s).expect("a switch");
             assert_eq!(switched_to(e, &sql).as_deref(), Some(s), "{sql}");

@@ -1,0 +1,24 @@
+{
+  "id": 73,
+  "method": "structure.preview",
+  "params": {
+    "session": 2,
+    "schema": "deadlock",
+    "table": "orders",
+    "action": {
+      "kind": "add_index",
+      "index": {
+        "name": "orders_status",
+        "kind": "unique",
+        "parts": [
+          {
+            "column": "status",
+            "expression": false,
+            "descending": true,
+            "prefix": 4
+          }
+        ]
+      }
+    }
+  }
+}

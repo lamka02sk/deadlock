@@ -1,0 +1,7 @@
+{
+  "id": 37,
+  "method": "tx.commit",
+  "params": {
+    "session": 2
+  }
+}

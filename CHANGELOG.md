@@ -6,6 +6,72 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- PostgreSQL, as a fifth engine. One connection opens one database and the sidebar lists
+  its schemas, system ones dimmed and last. The schema chip sets `search_path`, and a
+  typed `SET search_path` is followed.
+  - Queries: dollar-quoted bodies and `DO` blocks split as one statement, `RAISE NOTICE`
+    lines show in Messages, Stop cancels the running query, Auto and Manual transactions.
+    `$1`, `$2`… are asked for and sent as parameters.
+  - Rows are edited by primary or unique key, otherwise by `ctid` with a note. Export and
+    CSV import work as on the other engines.
+  - Explain shows the estimated plan and the measured one (`EXPLAIN (ANALYZE, BUFFERS)`).
+  - Structure: columns (type, default, nullability, identity, comment), indexes, foreign
+    keys, checks, rename, truncate, drop with Cascade, and New table.
+  - Object editor: views, materialized views, functions, procedures, triggers, sequences
+    and enum, composite or domain types. A change runs in one transaction; a changed
+    signature drops and creates the function and grants what it had again. A domain's
+    default, NOT NULL and checks change in place.
+  - Partitioned tables and their partitions are marked in the sidebar.
+  - Search everywhere, the schema diagram, Sessions with blocking chains (Cancel
+    statement, End session) and Server configuration (`ALTER SYSTEM` and a reload, with
+    the settings that need a restart marked). A role that is not a superuser can change
+    the settings it was granted `ALTER SYSTEM` on (PostgreSQL 15 or newer).
+  - Encryption "Prefer" and "Require" do not check the certificate; "Verify certificate"
+    checks it and the host name, and says why a certificate was refused.
+- Remote server (Settings → Remote), off by default: it lets the Android app below drive
+  this Deadlock over your VPN. It listens on the one address you type, pairs a phone with
+  a six-digit code and lists the paired phones, each with Revoke. What a paired phone can
+  do and how the link is protected is in `SECURITY.md`.
+- Android companion app, attached to the release as `Deadlock-<version>.apk` (Android 8.0
+  or newer). It has no database drivers: connections, SSH tunnels and passwords stay on
+  the computer, and it works with every engine the desktop does. From the phone you can
+  browse a project's databases, read and edit rows, run SQL in query, file and console
+  tabs with completion, change table structure and objects, edit the project's `.sql`
+  files, search the query history and create connections. It can ask for the fingerprint
+  or screen lock when it opens, and takes a hardware keyboard's shortcuts. Screens,
+  sheets and dialogs move into place, and the system's animation setting turns that off.
+- Animations: dialogs, menus, popovers and the completion list fade and rise into place;
+  sidebar, Files and plan chevrons turn and the rows they open fade in; inline result
+  blocks, arriving rows, the History and Files panels, the pending-changes band and
+  status notices fade in; a tab or Settings section switched to settles in. Closing is
+  instant, and nothing waits for an animation.
+- Smooth scrolling: a mouse wheel notch glides to its place in the sidebar, lists,
+  Settings, the SQL editor and the data grid. Touchpad scrolling, scrollbar drags and
+  keyboard scrolling are as before.
+- Settings → Appearance: "Animations" and "Smooth scrolling", both on by default. Both
+  are also off when the system asks for reduced motion.
+- Power saver: while the system saves power, Deadlock draws 30 frames a second, as
+  before. It now says so once, and the status bar shows "Power saver: 30 fps"; a click
+  switches to full speed and back. The choice is remembered and takes effect when the
+  window is opened again, which the status bar offers.
+- Edit view on a view's Structure toolbar opens it in the object editor.
+
+### Changed
+
+- The object editor's SQL is as tall as its text: view queries, routine and trigger
+  bodies, package and type specs and bodies scroll with the page instead of inside a
+  fixed-height box. Ctrl+F's panel stays at the top of the window while you scroll.
+- Dialogs float with a soft shadow.
+- Oracle: Add column shows its position as "at the end" and Add index has no prefix
+  field. Oracle refused any other choice.
+
+### Fixed
+
+- MySQL and MariaDB: "Verify certificate" through an SSH tunnel checked the certificate
+  against `127.0.0.1` instead of the server's host name, so it could not pass.
+
 ## [0.1.6] - 2026-11-26
 
 ### Added

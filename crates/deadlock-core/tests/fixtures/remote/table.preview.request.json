@@ -1,0 +1,7 @@
+{
+  "id": 26,
+  "method": "table.preview",
+  "params": {
+    "view": 5
+  }
+}

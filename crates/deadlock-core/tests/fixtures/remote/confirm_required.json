@@ -1,0 +1,7 @@
+{
+  "id": 42,
+  "error": {
+    "code": "confirm_required",
+    "message": "Changes data on a production connection: confirm the statements first."
+  }
+}

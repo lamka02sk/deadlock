@@ -166,6 +166,7 @@ pub(super) async fn definition(
         "function" => ("FUNCTION", 2),
         "trigger" => ("TRIGGER", 2),
         "event" => ("EVENT", 3),
+        "table" => ("TABLE", 1),
         "view" => ("VIEW", 1),
         "sequence" => ("SEQUENCE", 1),
         _ => return Err(DriverError::Invalid(format!("{kind} has no definition"))),

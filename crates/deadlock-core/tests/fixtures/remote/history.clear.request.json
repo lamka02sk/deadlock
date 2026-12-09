@@ -1,0 +1,7 @@
+{
+  "id": 60,
+  "method": "history.clear",
+  "params": {
+    "project": "/home/me/shop"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "id": 50,
+  "method": "files.list",
+  "params": {
+    "project": "/home/me/shop"
+  }
+}

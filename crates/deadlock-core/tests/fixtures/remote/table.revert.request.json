@@ -1,0 +1,10 @@
+{
+  "id": 23,
+  "method": "table.revert",
+  "params": {
+    "view": 5,
+    "row": {
+      "loaded": 12
+    }
+  }
+}

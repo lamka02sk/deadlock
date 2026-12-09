@@ -1,0 +1,9 @@
+{
+  "id": 31,
+  "method": "query.run",
+  "params": {
+    "session": 2,
+    "text": "delete from orders",
+    "confirmed": true
+  }
+}

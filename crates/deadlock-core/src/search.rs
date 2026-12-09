@@ -6,13 +6,16 @@
 
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 use crate::driver::{NodeKind, ObjectNode};
 
 /// Rows each engine query returns at most; a group that reaches it says so.
 pub const LIMIT: usize = 200;
 
 /// The palette's groups, in the order it shows them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Group {
     Objects,
     Columns,
@@ -20,7 +23,7 @@ pub enum Group {
 }
 
 /// A source line that matches: 1-based number, its text, the matched byte ranges.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     pub number: usize,
     pub text: String,
@@ -28,7 +31,7 @@ pub struct Line {
 }
 
 /// One result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hit {
     pub group: Group,
     /// Database or schema (`db0` on Redis).
@@ -39,8 +42,10 @@ pub struct Hit {
     /// `trigger`, `event`; the key type on Redis; `column` for columns.
     pub kind: String,
     /// Columns: the column and its type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub column: Option<(String, String)>,
     /// Code: the first line that matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<Line>,
 }
 
@@ -86,7 +91,10 @@ impl Hit {
 
     /// Whether the hit is a table-like object that opens in a data tab.
     pub fn is_table(&self) -> bool {
-        matches!(self.kind.as_str(), "table" | "view" | "materialized view")
+        matches!(
+            self.kind.as_str(),
+            "table" | "view" | "materialized view" | "foreign table"
+        )
     }
 }
 

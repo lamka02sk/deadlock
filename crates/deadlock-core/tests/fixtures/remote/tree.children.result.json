@@ -1,0 +1,34 @@
+{
+  "id": 10,
+  "result": {
+    "nodes": [
+      {
+        "name": "shop",
+        "kind": "database"
+      },
+      {
+        "name": "orders",
+        "kind": "table",
+        "children": [
+          {
+            "name": "id",
+            "kind": "column",
+            "detail": "int unsigned",
+            "primary_key": true
+          },
+          {
+            "name": "customer_id",
+            "kind": "column",
+            "detail": "int",
+            "foreign_key": true
+          }
+        ]
+      },
+      {
+        "name": "information_schema",
+        "kind": "database",
+        "system": true
+      }
+    ]
+  }
+}

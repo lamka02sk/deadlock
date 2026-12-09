@@ -1,0 +1,11 @@
+{
+  "id": 72,
+  "result": {
+    "statements": [
+      "alter table `shop`.`orders` drop column `note`"
+    ],
+    "hints": [
+      "Drops column note and every value in it."
+    ]
+  }
+}

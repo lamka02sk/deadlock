@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::driver::{Column, Driver, Row, Value};
-use crate::edit::{TableInfo, literal, oracle_literal, quote_ident};
+use crate::edit::{TableInfo, literal, oracle_literal, postgres_literal, quote_ident};
 
 /// The file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +78,8 @@ pub enum Dialect {
         backslash_escapes: bool,
     },
     Oracle,
+    /// PostgreSQL: `"names"`, its literals, multi-row INSERTs.
+    Postgres,
 }
 
 /// What to write.
@@ -259,6 +261,7 @@ impl<W: Write> Writer<W> {
                     let lit = match self.dialect {
                         Dialect::Mysql { backslash_escapes } => literal(cell(i), backslash_escapes),
                         Dialect::Oracle => oracle_literal(cell(i)),
+                        Dialect::Postgres => postgres_literal(cell(i)),
                     };
                     values.push_str(&lit.map_err(|e| format!("row {}: {e}", self.rows + 1))?);
                 }
@@ -269,7 +272,7 @@ impl<W: Write> Writer<W> {
                         self.starts.push(self.written + self.line.len());
                         let _ = writeln!(self.line, "{} {values};", self.prefix);
                     }
-                    Dialect::Mysql { .. } => {
+                    Dialect::Mysql { .. } | Dialect::Postgres => {
                         if self.batch.0 > 0
                             && (self.batch.0 >= BATCH_ROWS
                                 || self.batch.1 + values.len() > BATCH_BYTES)
@@ -364,7 +367,7 @@ fn unique(names: &[&str]) -> Vec<String> {
 fn sql_ident(dialect: Dialect, name: &str) -> String {
     match dialect {
         Dialect::Mysql { .. } => quote_ident(name),
-        Dialect::Oracle => format!("\"{}\"", name.replace('"', "\"\"")),
+        Dialect::Oracle | Dialect::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
     }
 }
 

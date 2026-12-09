@@ -107,3 +107,69 @@ Grep `Deadlock patch`.
   mouse. Modifier events reach the listener only when the editor is on the focus path.
   Not observable under Xvfb (XTEST modifier presses produce no `ModifiersChanged` there);
   the mouse-move path was checked.
+
+## 5. Editors that grow in a scrolling page
+
+`src/input/base/state.rs` (`EditorState::grow_in`, `page_panel_offset`, `set_page_top`,
+the hook at the top of `scroll_to_with_padding`), `base/element.rs` (prepaint), and
+`vendor/gpui-component/src/input/input.rs` (`render_editor`). Grep `Deadlock patch`.
+
+`EditorState::grow_in(page)` makes a code editor as many rows tall as its text (no
+trailing empty rows), inside a div that scrolls with `page` (`track_scroll`). The object
+editor's view queries and routine bodies use it, so the whole form scrolls as one page.
+
+- Rows follow `wrap_row_count` in prepaint; a change asks for one more frame.
+- Only the rows inside the window's content mask are laid out: `calculate_visible_range`
+  gets the clipped part of the editor as its viewport. 5,000 lines (110,000 px tall) drew
+  at p50 11.0 ms CPU under Xvfb + lavapipe, the stock 50,000-line editor at 11.4 ms.
+- The wheel already goes to the page: text that fits does not take it.
+- The caret is revealed by scrolling `page` (focused editor, selection changed), and so
+  is any offset `scroll_to_with_padding` is asked for (search stepping to a match).
+- The search panel floats over the rows at the top of the page's viewport instead of
+  sitting above the first line; matches are revealed four rows below the top to clear it.
+
+Known gaps: the reveal lands one frame after the caret moves; a page-up / page-down moves
+by the editor's (whole) height.
+
+## 6. The system's reduced-motion reading while the app overrides it
+
+`src/reduce_motion.rs` (`system_reduce_motion`), re-exported from `src/lib.rs`. Grep
+`Deadlock patch`.
+
+Deadlock's Settings → Appearance → Animations off calls
+`set_reduce_motion_preference(Reduce)`, which takes GPUI's reduced-motion flag over so
+every kit and app animation snaps. Its wheel glide has a switch of its own (Smooth
+scrolling) and must still stop when the *system* asks for reduced motion, which the flag
+no longer says once the app owns it. `system_reduce_motion(cx)` returns the last system
+reading kept in the module's global (false until one arrives). Eight lines, no
+behaviour change for anything else.
+
+## 7. Enter motion for popovers, context menus and the completion list (`vendor/gpui-component`)
+
+`src/popover.rs` (`Popover`'s `content`), `src/menu/popup_menu.rs` (`PopupMenu::render`),
+`src/input/popovers/completion_menu.rs` (`CompletionMenu::render`). Grep
+`Deadlock patch`.
+
+Upstream animates only the Select / Combobox / DatePicker dropdowns
+(`popover::dropdown_popup`: 150 ms, fade, 8 px slide out of the trigger, shadow ramped by
+the cube of the fade so it never shows through the half-faded panel). Every other popup
+appeared in one frame:
+
+- A `Popover` that draws its own surface (`appearance(true)`, the default) now enters the
+  same way, sliding down out of the trigger, or up when anchored at a bottom corner
+  (it opens above). `appearance(false)` popovers (DropdownMenu, which hosts a
+  PopupMenu) are left alone, so nothing animates twice. Deadlock's project switcher,
+  schema menu, Tx menu, export menus, page-size menu and diagram menus are Popovers.
+- `PopupMenu` (context menus and their submenus) fades in over 120 ms while it settles
+  the last 4 px down, shadow ramped the same way.
+- The editor's completion list fades in over 100 ms when it opens, without a slide (it
+  opens under the text being typed); narrowing the list while typing does not replay it.
+
+All three use GPUI's `with_animation`, keyed under the surface, so they replay each time
+the surface mounts and adopt the end state at once under reduced motion. No exit motion:
+a closing surface stops rendering in the frame its state flips, as upstream's dropdowns.
+
+Measured in the real app under Xvfb + lavapipe (frames ~48 ms apart): a context menu
+reaches full opacity on the second frame after the click, a Popover on the third; with
+Deadlock's Animations off the context menu is complete in the first frame. Not measured: frame cost
+(three or four extra frames of a small surface per open).

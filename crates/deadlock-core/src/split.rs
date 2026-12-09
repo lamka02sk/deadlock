@@ -15,24 +15,246 @@ use crate::connection::Engine;
 ///
 /// - MySQL and MariaDB: `;` or the delimiter set by a `DELIMITER` line; `'…'` and `"…"`
 ///   strings with backslash escapes and doubled quotes, `` `…` `` identifiers, `-- `, `#`
-///   and `/* */` comments. `/*! */` and `/*+ */` are code, not comments.
+///   and `/* */` comments. `/*! */` and MariaDB's `/*M! */` are code, read inside as
+///   code; `/*+ */` hints are code kept whole.
 /// - Oracle: `;`, except in PL/SQL blocks (`BEGIN`, `DECLARE`, `CREATE … PROCEDURE` and
 ///   the like), which end at a `/` on a line of its own and keep their `END;`. `q'[…]'`
 ///   quoting, `--` and `/* */` comments.
+/// - PostgreSQL: `;`, except inside `'…'` (with `E'…'` backslash escapes), `"…"`
+///   names, dollar-quoted strings (`$$…$$`, `$tag$…$tag$`), `--` and nested `/* */`
+///   comments, and the `BEGIN ATOMIC … END` body of a `CREATE FUNCTION` or
+///   `CREATE PROCEDURE`, as `psql` reads them.
 /// - Redis: one command per non-blank line.
 pub fn split(text: &str, engine: Engine) -> Vec<Range<usize>> {
-    split_in_mode(text, engine, true)
+    split_in_mode(text, engine, Lexing::default())
 }
 
-/// [`split`] for a MySQL / MariaDB session whose `sql_mode` may hold
-/// `NO_BACKSLASH_ESCAPES`: with `backslash_escapes` off, `\` in a string is a plain
-/// character (`'a\'` is a whole literal). Oracle and Redis ignore it.
-pub fn split_in_mode(text: &str, engine: Engine, backslash_escapes: bool) -> Vec<Range<usize>> {
+/// How a MySQL / MariaDB session's `sql_mode` reads quotes. Without backslash escapes
+/// (`NO_BACKSLASH_ESCAPES`) `\` in a string is a plain character (`'a\'` is a whole
+/// literal); with `ANSI_QUOTES` `"…"` is a name, where `\` is plain too. Oracle and
+/// Redis ignore it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lexing {
+    pub backslash_escapes: bool,
+    pub ansi_quotes: bool,
+}
+
+impl Default for Lexing {
+    /// The server's default mode.
+    fn default() -> Self {
+        Self {
+            backslash_escapes: true,
+            ansi_quotes: false,
+        }
+    }
+}
+
+impl Lexing {
+    /// Every mode a session can lex in.
+    pub const ALL: [Self; 4] = [
+        Self {
+            backslash_escapes: true,
+            ansi_quotes: false,
+        },
+        Self {
+            backslash_escapes: false,
+            ansi_quotes: false,
+        },
+        Self {
+            backslash_escapes: true,
+            ansi_quotes: true,
+        },
+        Self {
+            backslash_escapes: false,
+            ansi_quotes: true,
+        },
+    ];
+
+    /// The lexing of a session with this `@@sql_mode`, which lists `ANSI` and `ORACLE`
+    /// expanded.
+    pub fn of(sql_mode: &str) -> Self {
+        let mode = sql_mode.to_ascii_uppercase();
+        Self {
+            backslash_escapes: !mode.contains("NO_BACKSLASH_ESCAPES"),
+            ansi_quotes: mode.contains("ANSI_QUOTES"),
+        }
+    }
+
+    /// Whether `\` escapes inside a string opened by `quote`.
+    pub(crate) fn escapes(self, quote: u8) -> bool {
+        self.backslash_escapes && !(quote == b'"' && self.ansi_quotes)
+    }
+}
+
+/// [`split`] for a MySQL / MariaDB session that lexes as `lexing` says.
+pub fn split_in_mode(text: &str, engine: Engine, lexing: Lexing) -> Vec<Range<usize>> {
     match engine {
-        Engine::Mysql | Engine::Mariadb => mysql(text, backslash_escapes),
+        Engine::Mysql | Engine::Mariadb => mysql(text, lexing, true),
         Engine::Oracle => oracle(text),
+        Engine::Postgres => postgres(text),
         Engine::Redis => lines(text),
     }
+}
+
+/// A byte of a PostgreSQL identifier (after its first).
+fn pg_ident(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
+}
+
+/// PostgreSQL: the end of the string, quoted name, dollar-quoted string or comment
+/// opened at `i`, and whether it is a comment; `None` when nothing opens there.
+/// Unterminated ones run to the end of the text.
+pub(crate) fn pg_skip(text: &str, i: usize) -> Option<(usize, bool)> {
+    let b = text.as_bytes();
+    let before = i.checked_sub(1).map(|p| b[p]);
+    match b[i] {
+        b'\'' => {
+            // `E'…'` reads backslash escapes; the `E` is a token of its own.
+            let escapes = matches!(before, Some(b'e' | b'E')) && (i < 2 || !pg_ident(b[i - 2]));
+            Some((quoted_end(b, i, escapes), false))
+        }
+        b'"' => Some((quoted_end(b, i, false), false)),
+        b'-' if b.get(i + 1) == Some(&b'-') => Some((line_end(b, i), true)),
+        b'/' if b.get(i + 1) == Some(&b'*') => Some((nested_comment_end(b, i), true)),
+        b'$' if !before.is_some_and(pg_ident) => {
+            let tag_len = b[i + 1..].iter().position(|&c| c == b'$')?;
+            let tag = &b[i + 1..i + 1 + tag_len];
+            let starts = tag.first().is_none_or(|&c| !c.is_ascii_digit());
+            if !starts || !tag.iter().all(|&c| pg_ident(c) && c != b'$') {
+                return None;
+            }
+            let delim = &b[i..i + tag_len + 2];
+            let body = i + delim.len();
+            let end = b[body..]
+                .windows(delim.len())
+                .position(|w| w == delim)
+                .map_or(b.len(), |n| body + n + delim.len());
+            Some((end, false))
+        }
+        _ => None,
+    }
+}
+
+/// The end of a PostgreSQL `/* */` comment opened at `i`, where comments nest.
+fn nested_comment_end(b: &[u8], i: usize) -> usize {
+    let (mut depth, mut j) = (0usize, i);
+    while j + 1 < b.len() {
+        match (b[j], b[j + 1]) {
+            (b'/', b'*') => {
+                depth += 1;
+                j += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                j += 2;
+                if depth == 0 {
+                    return j;
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    b.len()
+}
+
+/// Whether a PostgreSQL statement starting with `text` creates a function or a
+/// procedure, whose SQL-standard body (`BEGIN ATOMIC … END`) holds `;`.
+fn is_pg_routine(text: &str) -> bool {
+    let words: Vec<String> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .take(4)
+        .map(str::to_ascii_uppercase)
+        .collect();
+    let rest = match words.as_slice() {
+        [c, o, r, rest @ ..] if c == "CREATE" && o == "OR" && r == "REPLACE" => rest,
+        [c, rest @ ..] if c == "CREATE" => rest,
+        _ => return false,
+    };
+    rest.first()
+        .is_some_and(|w| w == "FUNCTION" || w == "PROCEDURE")
+}
+
+fn postgres(text: &str) -> Vec<Range<usize>> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut cur = Current::default();
+    // `BEGIN` / `CASE` … `END` nesting inside a routine's atomic body.
+    let (mut routine, mut depth) = (false, 0u32);
+    let mut i = 0;
+    while i < b.len() {
+        if let Some((end, comment)) = pg_skip(text, i) {
+            if !comment {
+                if cur.is_empty() {
+                    routine = false;
+                }
+                cur.mark(i..end);
+            }
+            i = end;
+            continue;
+        }
+        let end = match b[i] {
+            b';' if depth == 0 => {
+                cur.finish(&mut out);
+                i += 1;
+                continue;
+            }
+            c if c.is_ascii_whitespace() => {
+                i += 1;
+                continue;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 => {
+                let end = b[i..]
+                    .iter()
+                    .position(|&c| !pg_ident(c))
+                    .map_or(b.len(), |n| i + n);
+                if cur.is_empty() {
+                    routine = is_pg_routine(&text[i..]);
+                    depth = 0;
+                }
+                if routine {
+                    let w = &text[i..end];
+                    if w.eq_ignore_ascii_case("BEGIN")
+                        || (depth > 0 && w.eq_ignore_ascii_case("CASE"))
+                    {
+                        depth += 1;
+                    } else if depth > 0 && w.eq_ignore_ascii_case("END") {
+                        depth -= 1;
+                    }
+                }
+                end
+            }
+            _ => i + 1,
+        };
+        cur.mark(i..end);
+        i = end;
+    }
+    cur.finish(&mut out);
+    out
+}
+
+/// Whether a MySQL / MariaDB server could run `text`, sent as one query, as more than
+/// one statement: split at `;` in any [`Lexing`], since the session's mode may not be
+/// the one assumed, and without `DELIMITER` lines, which the server does not know.
+pub fn many_statements(text: &str) -> bool {
+    Lexing::ALL
+        .into_iter()
+        .any(|lexing| mysql(text, lexing, false).len() > 1)
+}
+
+/// The length of a MySQL `/*!` or MariaDB `/*M!` opener at `i`, version digits
+/// included: what follows is code.
+pub(crate) fn executable_opener(b: &[u8], i: usize) -> Option<usize> {
+    let mark = match b.get(i + 2..)? {
+        [b'!', ..] => 3,
+        [b'M', b'!', ..] => 4,
+        _ => return None,
+    };
+    let digits = b[i + mark..]
+        .iter()
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+    Some(mark + digits)
 }
 
 /// The statement to run for a caret at `offset`: the one around it, else the last one
@@ -106,14 +328,18 @@ pub(crate) fn quoted_end(b: &[u8], i: usize, backslash: bool) -> usize {
     b.len()
 }
 
-fn mysql(text: &str, backslash_escapes: bool) -> Vec<Range<usize>> {
+/// `client`: `DELIMITER` lines change the delimiter, as the `mysql` client reads them.
+fn mysql(text: &str, lexing: Lexing, client: bool) -> Vec<Range<usize>> {
     let b = text.as_bytes();
     let mut out = Vec::new();
     let mut cur = Current::default();
     let mut delimiter = b";".to_vec();
+    // Inside `/*! … */`, whose `*/` is the statement's.
+    let mut executable = false;
     let mut i = 0;
     while i < b.len() {
-        if cur.is_empty()
+        if client
+            && cur.is_empty()
             && i == line_start(b, i) + leading_blanks(&b[line_start(b, i)..])
             && let Some(next) = delimiter_command(text, i)
         {
@@ -125,11 +351,13 @@ fn mysql(text: &str, backslash_escapes: bool) -> Vec<Range<usize>> {
         }
         if b[i..].starts_with(&delimiter) {
             cur.finish(&mut out);
+            // The server reads the next statement afresh.
+            executable = false;
             i += delimiter.len();
             continue;
         }
         let end = match b[i] {
-            b'\'' | b'"' => quoted_end(b, i, backslash_escapes),
+            q @ (b'\'' | b'"') => quoted_end(b, i, lexing.escapes(q)),
             b'`' => quoted_end(b, i, false),
             b'#' => {
                 i = line_end(b, i);
@@ -142,13 +370,20 @@ fn mysql(text: &str, backslash_escapes: bool) -> Vec<Range<usize>> {
                 i = line_end(b, i);
                 continue;
             }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                let end = block_comment_end(b, i);
-                if !matches!(b.get(i + 2), Some(b'!' | b'+')) {
-                    i = end;
+            b'/' if b.get(i + 1) == Some(&b'*') => match executable_opener(b, i) {
+                Some(n) => {
+                    executable = true;
+                    i + n
+                }
+                None if b.get(i + 2) == Some(&b'+') => block_comment_end(b, i),
+                None => {
+                    i = block_comment_end(b, i);
                     continue;
                 }
-                end
+            },
+            b'*' if executable && b.get(i + 1) == Some(&b'/') => {
+                executable = false;
+                i + 2
             }
             c if c.is_ascii_whitespace() => {
                 i += 1;
@@ -239,11 +474,15 @@ fn oracle(text: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// The bind variables of one Oracle statement (`:name`, `:1`), upper-cased and in
-/// order of first use, as the server names them. Strings, comments, quoted names and
-/// DDL (where `:NEW` and `:OLD` in a trigger are not binds) hold none. Other engines
-/// have no binds.
+/// The bind variables of one statement, as the server names them. Oracle: `:name`,
+/// `:1`, upper-cased, in order of first use. PostgreSQL: `$1`, `$2`…, in number order.
+/// Strings, comments, quoted names and DDL (where Oracle's `:NEW` in a trigger and
+/// PostgreSQL's `$1` in a function body are not binds) hold none. Other engines have
+/// no binds.
 pub fn bind_names(text: &str, engine: Engine) -> Vec<String> {
+    if engine == Engine::Postgres {
+        return pg_bind_names(text);
+    }
     if engine != Engine::Oracle
         || crate::classify::classify(text, engine).kind == crate::classify::Kind::Ddl
     {
@@ -287,6 +526,86 @@ pub fn bind_names(text: &str, engine: Engine) -> Vec<String> {
         };
     }
     out
+}
+
+/// Where PostgreSQL's `$n` parameters are and their numbers: outside strings,
+/// dollar-quoted bodies, comments and quoted names. Statements whose `$n` mean
+/// something else hold none: DDL (a function's arguments in its body, `BEGIN ATOMIC`
+/// and `RETURN` ones included), `DO` and `PREPARE` (the prepared statement's own
+/// parameters).
+fn pg_binds(text: &str) -> Vec<(std::ops::Range<usize>, u32)> {
+    let first = tokens(text, Engine::Postgres)
+        .first()
+        .map(|r| text[r.clone()].to_ascii_uppercase());
+    if matches!(first.as_deref(), Some("DO" | "PREPARE"))
+        || crate::classify::classify(text, Engine::Postgres).kind == crate::classify::Kind::Ddl
+    {
+        return Vec::new();
+    }
+    let b = text.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if let Some((end, _)) = pg_skip(text, i) {
+            i = end;
+            continue;
+        }
+        let param = b[i] == b'$'
+            && !i.checked_sub(1).is_some_and(|p| pg_ident(b[p]))
+            && b.get(i + 1).is_some_and(u8::is_ascii_digit);
+        if !param {
+            i += 1;
+            continue;
+        }
+        let end = b[i + 1..]
+            .iter()
+            .position(|c| !c.is_ascii_digit())
+            .map_or(b.len(), |n| i + 1 + n);
+        if let Ok(n) = text[i + 1..end].parse::<u32>()
+            && n > 0
+        {
+            found.push((i..end, n));
+        }
+        i = end;
+    }
+    found
+}
+
+/// The numbers in `found`, each once, lowest first.
+fn pg_numbers(found: &[(std::ops::Range<usize>, u32)]) -> Vec<u32> {
+    let mut numbers: Vec<u32> = found.iter().map(|(_, n)| *n).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
+
+fn pg_bind_names(text: &str) -> Vec<String> {
+    pg_numbers(&pg_binds(text))
+        .into_iter()
+        .map(|n| format!("${n}"))
+        .collect()
+}
+
+/// `text` with its parameters numbered from 1 without gaps, and the names they had,
+/// in that order. PostgreSQL cannot prepare `$2` without a `$1`: it has no type for
+/// the parameter nobody uses.
+pub(crate) fn pg_dense(text: &str) -> (String, Vec<String>) {
+    let found = pg_binds(text);
+    let numbers = pg_numbers(&found);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (range, n) in &found {
+        // `numbers` holds every number in `found`.
+        let rank = numbers
+            .iter()
+            .position(|m| m == n)
+            .map_or(*n as usize, |i| i + 1);
+        out.push_str(&text[at..range.start]);
+        out.push_str(&format!("${rank}"));
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    (out, numbers.into_iter().map(|n| format!("${n}")).collect())
 }
 
 /// Whether the byte before `i` continues an identifier (so `q'` there is not a q-quote,
@@ -396,12 +715,20 @@ pub fn tokens(text: &str, engine: Engine) -> Vec<Range<usize>> {
         }
         return out;
     }
-    let mysql = engine != Engine::Oracle;
+    let mysql = matches!(engine, Engine::Mysql | Engine::Mariadb);
+    let pg = engine == Engine::Postgres;
     let word =
         |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'#' | b'@') || c >= 0x80;
     while i < b.len() {
         let c = b[i];
         let start = i;
+        if pg && let Some((end, comment)) = pg_skip(text, i) {
+            if !comment {
+                out.push(start..end);
+            }
+            i = end;
+            continue;
+        }
         i = match c {
             c if c.is_ascii_whitespace() => {
                 i += 1;
@@ -419,7 +746,11 @@ pub fn tokens(text: &str, engine: Engine) -> Vec<Range<usize>> {
                 i = block_comment_end(b, i);
                 continue;
             }
-            b'q' | b'Q' if !mysql && b.get(i + 1) == Some(&b'\'') && !word_before(b, i) => {
+            b'q' | b'Q'
+                if engine == Engine::Oracle
+                    && b.get(i + 1) == Some(&b'\'')
+                    && !word_before(b, i) =>
+            {
                 q_quote_end(text, i)
             }
             b'\'' | b'"' | b'`' => quoted_end(b, i, mysql && c != b'`'),
@@ -576,8 +907,51 @@ mod tests {
     fn no_backslash_escapes_ends_a_string_at_its_quote() {
         // `'a\'` is a whole literal without escapes, so `';'` is the second value.
         let text = "SELECT 'a\\', ';'";
-        assert_eq!(split_in_mode(text, Engine::Mysql, true).len(), 2);
-        assert_eq!(split_in_mode(text, Engine::Mariadb, false).len(), 1);
+        let plain = Lexing {
+            backslash_escapes: false,
+            ansi_quotes: false,
+        };
+        assert_eq!(
+            split_in_mode(text, Engine::Mysql, Lexing::default()).len(),
+            2
+        );
+        assert_eq!(split_in_mode(text, Engine::Mariadb, plain).len(), 1);
+    }
+
+    #[test]
+    fn sql_mode_payloads_split_as_their_session_reads_them() {
+        let no_escapes = Lexing::of("STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES");
+        let ansi = Lexing::of("REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ANSI");
+        let single = "SELECT 'a\\'; COMMIT; SET SESSION TRANSACTION READ WRITE; DROP TABLE t; -- '";
+        let double = single.replace('\'', "\"");
+        assert_eq!(split(single, Engine::Mysql).len(), 1);
+        assert_eq!(split_in_mode(single, Engine::Mysql, no_escapes).len(), 4);
+        assert_eq!(split(&double, Engine::Mysql).len(), 1);
+        assert_eq!(split_in_mode(&double, Engine::Mysql, ansi).len(), 4);
+        assert!(many_statements(single) && many_statements(&double));
+        assert!(!many_statements("SELECT 'a;b', \"c;d\", `e;f` -- ;"));
+    }
+
+    #[test]
+    fn executable_comments_are_read_as_code() {
+        for text in [
+            "SELECT 1 /*! ; DROP TABLE t */",
+            "SELECT 1 /*!50000 ; DROP TABLE t */",
+            "SELECT 1 /*M! ; DROP TABLE t */",
+            "SELECT 1 /*M!100100 ; DROP TABLE t */",
+        ] {
+            assert_eq!(my(text).len(), 2, "{text}");
+            assert!(many_statements(text), "{text}");
+        }
+        assert_eq!(my("SELECT 1 /* ; DROP TABLE t */"), ["SELECT 1"]);
+        assert_eq!(my("SELECT /*+ BKA(t) ; */ 1"), ["SELECT /*+ BKA(t) ; */ 1"]);
+    }
+
+    #[test]
+    fn the_server_knows_no_delimiter_lines() {
+        let text = "DELIMITER $$\nSELECT 1; DROP TABLE t$$";
+        assert_eq!(my(text), ["SELECT 1; DROP TABLE t"]);
+        assert!(many_statements(&text[13..]));
     }
 
     #[test]
@@ -661,6 +1035,67 @@ mod tests {
         assert_eq!(ora("SELECT q'"), ["SELECT q'"]);
     }
 
+    fn pg(text: &str) -> Vec<&str> {
+        parts(text, Engine::Postgres)
+    }
+
+    #[test]
+    fn postgres_dollar_quotes_hold_semicolons() {
+        let text = "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  \
+                    RAISE NOTICE 'a;b';\n  RETURN 1;\nEND;\n$$;\nDO $body$ BEGIN \
+                    PERFORM 1; END $body$;\nSELECT $1, a$$b FROM t";
+        let p = pg(text);
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert!(p[0].ends_with("$$"));
+        assert_eq!(p[1], "DO $body$ BEGIN PERFORM 1; END $body$");
+        assert_eq!(p[2], "SELECT $1, a$$b FROM t");
+        // A different tag inside does not close it.
+        assert_eq!(pg("SELECT $a$ x $$ ; $a$; SELECT 2").len(), 2);
+    }
+
+    #[test]
+    fn postgres_strings_and_comments() {
+        assert_eq!(
+            pg("SELECT E'it\\'s;'; SELECT 'a\\'; SELECT 3"),
+            ["SELECT E'it\\'s;'", "SELECT 'a\\'", "SELECT 3"]
+        );
+        assert_eq!(
+            pg("/* a /* nested; */ still; */ SELECT 1; -- x;\nSELECT \"a;b\""),
+            ["SELECT 1", "SELECT \"a;b\""]
+        );
+        // `e'` after a word is no escape string.
+        assert_eq!(pg("SELECT name'x\\'; SELECT 2").len(), 2);
+        assert_eq!(pg("SELECT 'open; SELECT 2"), ["SELECT 'open; SELECT 2"]);
+    }
+
+    #[test]
+    fn postgres_atomic_bodies_keep_their_semicolons() {
+        let text = "CREATE OR REPLACE FUNCTION f(a int) RETURNS int LANGUAGE sql\n\
+                    BEGIN ATOMIC\n  SELECT CASE WHEN a > 0 THEN 1 ELSE 0 END;\n  \
+                    SELECT a;\nEND;\nBEGIN; SELECT 1; END;";
+        let p = pg(text);
+        assert_eq!(p.len(), 4, "{p:?}");
+        assert!(p[0].ends_with("SELECT a;\nEND"));
+        assert_eq!(&p[1..], ["BEGIN", "SELECT 1", "END"]);
+    }
+
+    #[test]
+    fn postgres_tokens_keep_dollar_strings_whole() {
+        let t: Vec<&str> = {
+            let text = "select $$a b$$, E'x', $1 -- c\n/* d */ from \"T\"";
+            tokens(text, Engine::Postgres)
+                .into_iter()
+                .map(|r| &text[r])
+                .collect()
+        };
+        assert_eq!(
+            t,
+            [
+                "select", "$$a b$$", ",", "E", "'x'", ",", "$1", "from", "\"T\""
+            ]
+        );
+    }
+
     #[test]
     fn redis_is_one_command_per_line() {
         let text = "SET a 1\r\n\n   GET a  \nHSET h f \"x;y\"";
@@ -700,5 +1135,47 @@ mod tests {
         );
         assert!(b("select to_char(sysdate, 'HH24:MI') from dual").is_empty());
         assert!(bind_names("select :a", Engine::Mysql).is_empty());
+    }
+
+    #[test]
+    fn postgres_binds_are_dollar_numbers_outside_bodies() {
+        let b = |t: &str| bind_names(t, Engine::Postgres);
+        assert_eq!(
+            b("SELECT $2, $1::int, $10 FROM t WHERE a = $1 AND b$1 = 3"),
+            ["$1", "$2", "$10"]
+        );
+        // Strings, escape strings, dollar-quoted strings, quoted names, comments.
+        assert!(
+            b("SELECT '$1', E'\\'$2', $$ $3 $$, $tag$ $4 $tag$, \"$5\" -- $6\n/* /* $7 */ $8 */")
+                .is_empty()
+        );
+        assert_eq!(b("SELECT $tag$x$tag$ || $1"), ["$1"]);
+        // Routine bodies: quoted, SQL-standard, and `RETURN`.
+        assert!(b("CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'SELECT $1 + 1'").is_empty());
+        assert!(b("create or replace function f(a int) returns int return $1 + 1").is_empty());
+        assert!(
+            b("CREATE PROCEDURE p(a int) BEGIN ATOMIC INSERT INTO t VALUES ($1); END").is_empty()
+        );
+        assert!(b("CREATE FUNCTION f(int) RETURNS int AS $$ SELECT $1 $$ LANGUAGE sql").is_empty());
+        assert!(b("DO $$ BEGIN PERFORM $1; END $$").is_empty());
+        assert!(b("do language plpgsql 'begin perform $1; end'").is_empty());
+        assert!(b("PREPARE q(int) AS SELECT $1").is_empty());
+        assert!(b("/* lead */ prepare q AS SELECT $1").is_empty());
+        // EXECUTE of a prepared statement and DML take binds.
+        assert_eq!(b("EXECUTE q($1)"), ["$1"]);
+        assert_eq!(b("UPDATE t SET a = $2 WHERE id = $1"), ["$1", "$2"]);
+        // Gaps are closed for the server; the names stay as typed.
+        assert_eq!(
+            pg_dense("SELECT $2::int, '$1', $7 FROM t WHERE a = $2"),
+            (
+                "SELECT $1::int, '$1', $2 FROM t WHERE a = $1".to_owned(),
+                vec!["$2".to_owned(), "$7".to_owned()]
+            )
+        );
+        assert_eq!(pg_dense("SELECT $1, $2").0, "SELECT $1, $2");
+        let body = "CREATE FUNCTION f(int) RETURNS int RETURN $1 + 1";
+        assert_eq!(pg_dense(body), (body.to_owned(), vec![]));
+        assert!(b("SELECT $0, $").is_empty());
+        assert!(bind_names("SELECT $1", Engine::Mysql).is_empty());
     }
 }

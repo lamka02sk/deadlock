@@ -340,6 +340,14 @@ impl RenderOnce for Popover {
         let children = self.children;
         let content = self.content;
         let trigger_style = self.trigger_style;
+        // Deadlock patch: a popover with its own surface enters as the dropdowns do,
+        // sliding out of the trigger's side (from below when it opens upwards).
+        let travel: f32 = match self.anchor {
+            Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => {
+                -f32::from(DROPDOWN_ENTER_OFFSET)
+            }
+            _ => DROPDOWN_ENTER_OFFSET.into(),
+        };
 
         BasePopover::new(self.id)
             .anchor(self.anchor)
@@ -349,7 +357,7 @@ impl RenderOnce for Popover {
             .default_open(self.default_open)
             .overlay_closable(self.overlay_closable)
             .content(move |state, window, cx| {
-                v_flex()
+                let surface = v_flex()
                     .id("content")
                     .occlude()
                     .tab_group()
@@ -401,7 +409,23 @@ impl RenderOnce for Popover {
                             .inset_0()
                             .size_full(),
                         )
-                    })
+                    });
+                if !appearance {
+                    return surface.into_any_element();
+                }
+                // The shadow ramps in by the cube of the fade, as in `dropdown_popup`.
+                surface
+                    .with_animation(
+                        "enter",
+                        Animation::new(DROPDOWN_ENTER_DURATION).with_easing(ease_out_cubic),
+                        move |surface, delta| {
+                            surface
+                                .top(px(travel * (1. - delta)))
+                                .opacity(delta)
+                                .shadow(popover_shadow(ring, delta * delta * delta))
+                        },
+                    )
+                    .into_any_element()
             })
             .when_some(self.trigger, |this, trigger| this.trigger_with(trigger))
             .when_some(trigger_style, |this, style| this.refine_style(&style))

@@ -1,0 +1,9 @@
+{
+  "id": 54,
+  "method": "files.create",
+  "params": {
+    "project": "/home/me/shop",
+    "path": "drafts",
+    "dir": true
+  }
+}

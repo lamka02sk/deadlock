@@ -19,6 +19,8 @@ dirs = "6"
 # Both already in the tree: CSV import decodes the file's encoding as it streams.
 encoding_rs = "0.8"
 encoding_rs_io = "0.1"
+# Already in the tree: pairing codes and device tokens come from the OS random source.
+getrandom = "0.3"
 keyring = "4"
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
 oracledb = "=26.0.0-beta.6"
@@ -28,9 +30,25 @@ redis = { version = "1.8", default-features = false, features = ["connection-man
 serde = { version = "1", features = ["derive"] }
 # Plans keep the server's key order.
 serde_json = { version = "1", features = ["preserve_order"] }
+# Already in the tree: only a device token's hash is stored.
+sha2 = "0.10"
+# Already in the tree: Format SQL, shared by the editor and the phone.
+sqlformat = "0.5"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 toml = "0.8"
+# Already in the tree through the GUI: a phone's Delete moves files to the system trash.
+trash = "5"
+# PostgreSQL. TLS through rustls (already in the tree for MySQL and Redis), on the
+# provider they use: with a second one switched on, rustls has no default and their
+# connections panic.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
+tokio-postgres = "0.7.19"
+tokio-postgres-rustls = { version = "0.14.0", features = ["aws-lc-rs"] }
+webpki-roots = "1"
+futures-util = "0.3"
+# Already in the tree through tokio-postgres: the buffer a bind value is written to.
+bytes = "1"
 
 [dev-dependencies]
 tempfile = "3"

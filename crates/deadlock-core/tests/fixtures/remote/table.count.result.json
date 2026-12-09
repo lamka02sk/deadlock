@@ -1,0 +1,7 @@
+{
+  "id": 16,
+  "result": {
+    "count": 1000000,
+    "capped": true
+  }
+}

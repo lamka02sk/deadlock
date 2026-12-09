@@ -1,0 +1,8 @@
+{
+  "id": 41,
+  "method": "table.apply",
+  "params": {
+    "view": 5,
+    "confirmed": true
+  }
+}

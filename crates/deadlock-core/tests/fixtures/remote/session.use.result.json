@@ -1,0 +1,23 @@
+{
+  "id": 40,
+  "result": {
+    "session": 2,
+    "project": "/home/me/shop",
+    "connection": "shop_dev",
+    "name": "Shop development",
+    "engine": "mysql",
+    "server_version": "MySQL 8.4.3",
+    "read_only": false,
+    "environment": "development",
+    "capabilities": {
+      "transactions": true,
+      "explain": true,
+      "structure": true,
+      "sessions": true,
+      "config": true,
+      "diagram": true
+    },
+    "manual": false,
+    "schema": "shop_archive"
+  }
+}

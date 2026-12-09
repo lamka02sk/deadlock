@@ -1,0 +1,45 @@
+{
+  "id": 14,
+  "result": {
+    "view": 6,
+    "columns": [
+      {
+        "name": "customer",
+        "type": "varchar(40)",
+        "nullable": false,
+        "auto_increment": false,
+        "generated": false,
+        "binary": false
+      },
+      {
+        "name": "total",
+        "type": "decimal(32,2)",
+        "nullable": false,
+        "auto_increment": false,
+        "generated": false,
+        "binary": false
+      }
+    ],
+    "key": [],
+    "read_only": "Views open read-only: a view has no key to identify its rows.",
+    "sql": "select `customer`, `total` from `shop`.`order_totals`\nwhere (\ntotal > 100\n)",
+    "rows": {
+      "from": 0,
+      "rows": [
+        [
+          "Ada",
+          "120.00"
+        ]
+      ],
+      "cut": [],
+      "loaded": 1,
+      "end": true,
+      "capped": false
+    },
+    "pending": {
+      "count": 0,
+      "summary": "",
+      "rows": []
+    }
+  }
+}

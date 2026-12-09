@@ -1,0 +1,42 @@
+{
+  "id": 91,
+  "result": {
+    "plan": {
+      "flavor": "mysql",
+      "object": {
+        "schema": "shop",
+        "name": "order_totals",
+        "kind": "view"
+      },
+      "previous": {
+        "schema": "shop",
+        "name": "order_totals",
+        "kind": "view"
+      },
+      "steps": [
+        {
+          "kind": "replace",
+          "description": "Replace order_totals in one statement: grants are kept",
+          "statements": [
+            "CREATE OR REPLACE ALGORITHM=UNDEFINED DEFINER=`app`@`%` SQL SECURITY DEFINER VIEW `shop`.`order_totals` AS\nselect 2 AS `two`"
+          ],
+          "cleanup": [],
+          "skippable": false
+        }
+      ],
+      "atomic": true,
+      "changes": [
+        "Query"
+      ],
+      "notices": [],
+      "body": "select 2 AS `two`",
+      "source_lines": false
+    },
+    "preview": "-- Replace order_totals in one statement: grants are kept\nCREATE OR REPLACE ALGORITHM=UNDEFINED DEFINER=`app`@`%` SQL SECURITY DEFINER VIEW `shop`.`order_totals` AS\nselect 2 AS `two`;\n",
+    "verb": "CREATE OR REPLACE",
+    "statements": 1,
+    "hints": [
+      "1 change: Query"
+    ]
+  }
+}

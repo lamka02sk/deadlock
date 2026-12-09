@@ -1,0 +1,10 @@
+{
+  "id": 17,
+  "method": "table.cell",
+  "params": {
+    "view": 5,
+    "row": 0,
+    "column": 1,
+    "offset": 262144
+  }
+}

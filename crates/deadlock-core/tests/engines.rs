@@ -659,6 +659,100 @@ fn mariadb_read_only_sessions() {
     read_only_sessions(Engine::Mariadb, 3307);
 }
 
+/// A read-only session reads quotes as its server does. Here the server starts the
+/// session without backslash escapes, so `'a\'` is a whole string: the text after it
+/// is three more statements, which must not pass as one read. Changing `sql_mode` is
+/// refused too. Only this test's user starts that way (`init_connect` skips root), and
+/// the global setting is restored however the test ends.
+fn read_only_sessions_lex_as_their_server(engine: Engine, port: u16) {
+    use deadlock_core::edit::quote_str;
+    use deadlock_core::split::split_in_mode;
+    let rt = Runtime::new().unwrap();
+    let cfg = ConnectionConfig {
+        encryption: Encryption::Off,
+        ..config(engine, port, "deadlock")
+    };
+    let root = connect_as(
+        &rt,
+        &ConnectionConfig {
+            user: "root".into(),
+            ..cfg.clone()
+        },
+    );
+    let old = match &rows(&rt, &*root, "SELECT @@GLOBAL.init_connect")[0][0] {
+        Value::Text(s) => s.clone(),
+        Value::Null => String::new(),
+        v => panic!("init_connect is {v:?}"),
+    };
+    for sql in [
+        "DROP USER IF EXISTS 'p_nbe'@'%'",
+        "CREATE USER 'p_nbe'@'%' IDENTIFIED BY 'deadlock'",
+        "GRANT ALL ON deadlock.* TO 'p_nbe'@'%'",
+        "DROP TABLE IF EXISTS p_nbe",
+        "CREATE TABLE p_nbe (id INT)",
+        "SET GLOBAL init_connect = 'SET SESSION sql_mode = IF(SUBSTRING_INDEX(USER(), ''@'', 1) \
+         = ''p_nbe'', CONCAT_WS('','', NULLIF(@@sql_mode, ''''), ''NO_BACKSLASH_ESCAPES''), \
+         @@sql_mode)'",
+    ] {
+        run(&rt, &*root, sql).unwrap();
+    }
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ro = connect_as(
+            &rt,
+            &ConnectionConfig {
+                user: "p_nbe".into(),
+                read_only: true,
+                ..cfg.clone()
+            },
+        );
+        let mode = rows(&rt, &*ro, "SELECT @@SESSION.sql_mode")[0][0].to_string();
+        assert!(mode.contains("NO_BACKSLASH_ESCAPES"), "{mode}");
+        for sql in [
+            "SET SESSION sql_mode = ''",
+            "SET @@sql_mode = 'ANSI_QUOTES'",
+        ] {
+            let err = run(&rt, &*ro, sql).unwrap_err();
+            assert!(err.contains("read-only"), "{sql}: {err}");
+        }
+        let smuggled =
+            "SELECT 'a\\'; COMMIT; SET SESSION TRANSACTION READ WRITE; DROP TABLE p_nbe; -- '";
+        let err = run(&rt, &*ro, smuggled).unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
+        // Split as the session reads it, the first part is a plain read.
+        let parts = split_in_mode(smuggled, engine, ro.lexing());
+        assert_eq!(parts.len(), 4);
+        assert_eq!(
+            run(&rt, &*ro, &smuggled[parts[0].clone()]).unwrap(),
+            [[Value::Text("a\\".into())]]
+        );
+        assert!(run(&rt, &*ro, &smuggled[parts[3].clone()]).is_err());
+        assert_eq!(count(&rt, &*root, "p_nbe"), "0");
+    }));
+    let restore = format!("SET GLOBAL init_connect = {}", quote_str(&old, true));
+    for sql in [
+        restore.as_str(),
+        "DROP USER IF EXISTS 'p_nbe'@'%'",
+        "DROP TABLE IF EXISTS p_nbe",
+    ] {
+        run(&rt, &*root, sql).unwrap();
+    }
+    if let Err(panic) = checked {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[test]
+#[ignore = "needs docker compose"]
+fn mysql_read_only_sessions_lex_as_their_server() {
+    read_only_sessions_lex_as_their_server(Engine::Mysql, 3306);
+}
+
+#[test]
+#[ignore = "needs docker compose"]
+fn mariadb_read_only_sessions_lex_as_their_server() {
+    read_only_sessions_lex_as_their_server(Engine::Mariadb, 3307);
+}
+
 /// Thick without Instant Client says so. Runs only with the loader pointed at an empty
 /// folder, in a process of its own: `DEADLOCK_ORACLE_CLIENT_DIR=$(mktemp -d) cargo test
 /// -p deadlock-core --test engines -- --ignored thick_without_instant_client`.
@@ -4536,12 +4630,12 @@ fn export_round_trip(
     for s in setup {
         run(&rt, &*driver, s).unwrap();
     }
-    let dialect = if cfg.engine == Engine::Oracle {
-        Dialect::Oracle
-    } else {
-        Dialect::Mysql {
+    let dialect = match cfg.engine {
+        Engine::Oracle => Dialect::Oracle,
+        Engine::Postgres => Dialect::Postgres,
+        _ => Dialect::Mysql {
             backslash_escapes: true,
-        }
+        },
     };
     let dir = tempfile::tempdir().unwrap();
     let export = |format: Format| {
@@ -4838,6 +4932,93 @@ mod tunnel {
         drop(tunnel);
     }
 
+    /// PostgreSQL through the tunnel: a query, a cancel (a second connection through
+    /// the same tunnel), and the end of the tunnel as a lost connection.
+    #[test]
+    #[ignore = "needs docker compose"]
+    fn tunnels_to_postgres() {
+        let rt = Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let known = known(&rt, &dir, true);
+        let tunnel = rt
+            .block_on(ssh::open(
+                &ssh_config(SshAuth::Key, "id_ed25519"),
+                "",
+                "postgres",
+                5432,
+                known,
+            ))
+            .unwrap();
+        let db = config(Engine::Postgres, tunnel.local.port(), "deadlock");
+        let driver = rt.block_on(connect(&db, PASSWORD)).unwrap();
+        assert_eq!(
+            rows(&rt, &*driver, "SELECT current_user::text"),
+            [[Value::Text("deadlock".into())]]
+        );
+        let started = Instant::now();
+        let (e, _) = rt.block_on(async {
+            let sleep = async {
+                match driver.execute("SELECT pg_sleep(30)").await {
+                    Ok(s) => s.collect().await.map(|_| ()),
+                    Err(e) => Err(e),
+                }
+            };
+            let cancel = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                driver.cancel().await
+            };
+            tokio::join!(sleep, cancel)
+        });
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("57014"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(rows(&rt, &*driver, "SELECT 1")[0][0], Value::Int(1));
+        drop(tunnel);
+        assert!(run(&rt, &*driver, "SELECT 1").is_err());
+    }
+
+    /// The TLS server through the tunnel: Require encrypts end to end, Verify
+    /// certificate still refuses the test CA.
+    #[test]
+    #[ignore = "needs docker compose"]
+    fn tunnels_to_postgres_over_tls() {
+        let rt = Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let known = known(&rt, &dir, true);
+        let tunnel = rt
+            .block_on(ssh::open(
+                &ssh_config(SshAuth::Password, ""),
+                "deadlock",
+                "postgres-tls",
+                5432,
+                known,
+            ))
+            .unwrap();
+        let db = |encryption| ConnectionConfig {
+            encryption,
+            ..config(Engine::Postgres, tunnel.local.port(), "deadlock")
+        };
+        let driver = rt
+            .block_on(connect(&db(Encryption::Require), PASSWORD))
+            .unwrap();
+        assert_eq!(
+            rows(
+                &rt,
+                &*driver,
+                "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+            ),
+            [[Value::Bool(true)]]
+        );
+        let e = rt
+            .block_on(connect(&db(Encryption::VerifyCertificate), PASSWORD))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("not signed by a trusted"), "{e}");
+        drop(driver);
+        drop(tunnel);
+    }
+
     /// Needs an agent holding `fixtures/ssh/id_ed25519`, so it runs only when asked:
     /// `eval $(ssh-agent) && ssh-add tests/fixtures/ssh/id_ed25519 &&
     /// DEADLOCK_TEST_AGENT=1 cargo test … tunnels_with_the_ssh_agent -- --ignored`.
@@ -5074,6 +5255,72 @@ fn import_round_trip(
     for s in drop {
         run(&rt, &*driver, s).unwrap();
     }
+}
+
+#[test]
+#[ignore = "needs docker compose"]
+fn postgres_exports_every_format_and_reimports() {
+    let table = |name: &str| {
+        format!(
+            "CREATE TABLE {name} (id int PRIMARY KEY, name varchar(50), amount numeric(30,4), \
+             big bigint, f float8, d date, ts timestamp(3), t time, b bytea, n int, \
+             tags text[], doc jsonb, ok boolean)"
+        )
+    };
+    let (src, copy) = (table("p14_src"), table("p14_copy"));
+    export_round_trip(
+        &config(Engine::Postgres, 5432, "deadlock"),
+        &[
+            &src,
+            &copy,
+            "INSERT INTO p14_src VALUES \
+             (1, E'it''s \"q\"\nnext', 12345678901234567890.1234, 9223372036854775807, 0.1, \
+              '2024-05-01', '2024-05-01 13:45:00.250', '23:59:59', '\\xdead', NULL, \
+              '{a,\"b c\"}', '{\"k\": [1, 2]}', true), \
+             (2, 'back\\slash, comma', -1.5, 0, 1e300, NULL, NULL, '12:00:00', '\\x', NULL, \
+              '{}', 'null', false), \
+             (3, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL, 7, NULL, NULL, NULL)",
+        ],
+        "SELECT * FROM p14_src ORDER BY id",
+        "p14_copy",
+        &[
+            "DROP TABLE IF EXISTS p14_src",
+            "DROP TABLE IF EXISTS p14_copy",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs docker compose"]
+fn postgres_imports_its_own_export() {
+    let table = |name: &str| {
+        format!(
+            "CREATE TABLE {name} (id int PRIMARY KEY, name varchar(50), amount numeric(30,4), \
+             d date, ts timestamptz, b bytea, ok boolean, doc jsonb, tags int[])"
+        )
+    };
+    let (src, copy) = (table("p14i_src"), table("p14i_copy"));
+    import_round_trip(
+        &config(Engine::Postgres, 5432, "deadlock"),
+        &[
+            &src,
+            &copy,
+            "INSERT INTO p14i_src VALUES \
+             (1, E'it''s \"q\"\nnext', 1.5, '2024-05-01', '2024-05-01 13:45:00+02', \
+              '\\xdead', true, '{\"a\": 1}', '{1,2}'), \
+             (2, 'back\\slash, comma', NULL, NULL, NULL, NULL, false, NULL, NULL), \
+             (3, 'x', -2, NULL, NULL, NULL, NULL, NULL, '{}')",
+        ],
+        "SELECT * FROM p14i_src ORDER BY id",
+        deadlock_core::edit::TableRef {
+            database: "public".into(),
+            table: "p14i_copy".into(),
+        },
+        &[
+            "DROP TABLE IF EXISTS p14i_src",
+            "DROP TABLE IF EXISTS p14i_copy",
+        ],
+    );
 }
 
 #[test]
@@ -6337,4 +6584,1596 @@ fn mariadb_heals_after_its_session_is_killed() {
 #[ignore = "needs docker compose"]
 fn oracle_heals_after_its_session_is_killed() {
     heals_after_its_session_is_killed(Engine::Oracle, 1521, "FREEPDB1", "system");
+}
+
+mod postgres {
+    //! PostgreSQL: `docker compose up -d --wait postgres postgres-tls`, then
+    //! `cargo test -p deadlock-core --test engines -- --ignored postgres`.
+
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use deadlock_core::classify::Kind;
+    use deadlock_core::connection::{ConnectionConfig, Encryption, Engine};
+    use deadlock_core::driver::{Driver, NodeKind, ObjectPath, Runtime, Value, connect};
+    use deadlock_core::split::split;
+
+    use super::{PASSWORD, config, run};
+
+    pub(super) fn cfg() -> ConnectionConfig {
+        config(Engine::Postgres, 5432, "deadlock")
+    }
+
+    pub(super) fn connect_pg(rt: &Runtime, c: &ConnectionConfig) -> Arc<dyn Driver> {
+        rt.block_on(connect(c, PASSWORD)).unwrap()
+    }
+
+    pub(super) fn exec(rt: &Runtime, d: &dyn Driver, sql: &str) {
+        if let Err(e) = run(rt, d, sql) {
+            panic!("{sql}: {e}");
+        }
+    }
+
+    pub(super) fn one(rt: &Runtime, d: &dyn Driver, sql: &str) -> Value {
+        run(rt, d, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .remove(0)
+            .remove(0)
+    }
+
+    fn path(p: &[&str]) -> ObjectPath {
+        ObjectPath(p.iter().map(|s| (*s).to_owned()).collect())
+    }
+
+    #[test]
+    #[ignore = "needs docker compose"]
+    fn postgres_connects_and_maps_types() {
+        let rt = Runtime::new().unwrap();
+        let d = connect_pg(&rt, &cfg());
+        assert!(
+            d.server_version().starts_with("PostgreSQL 1"),
+            "{}",
+            d.server_version()
+        );
+        assert!(d.session_id().is_some());
+        exec(&rt, &*d, "DROP TYPE IF EXISTS pg_mood CASCADE");
+        exec(&rt, &*d, "CREATE TYPE pg_mood AS ENUM ('ok', 'sad')");
+        let got = run(
+            &rt,
+            &*d,
+            "SELECT 1::int2, 42, 9000000000::int8, 1.50::numeric(5,2), 2.5::float8, true, \
+             'héllo'::text, NULL::text, '\\xdead'::bytea, DATE '2026-12-09', \
+             TIMESTAMP '2026-12-09 10:11:12.5', TIMESTAMPTZ '2026-12-09 10:11:12+00', \
+             TIME '16:05:00', INTERVAL '1 day 2 hours', \
+             'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, '{\"a\": 1}'::jsonb, \
+             ARRAY[1, 2], 'ok'::pg_mood, 'NaN'::numeric, '(1,2)'::point",
+        )
+        .unwrap();
+        let r = &got[0];
+        assert_eq!(r[0], Value::Int(1));
+        assert_eq!(r[1], Value::Int(42));
+        assert_eq!(r[2], Value::Int(9_000_000_000));
+        assert_eq!(r[3], Value::Decimal("1.50".into()));
+        assert_eq!(r[4], Value::Float(2.5));
+        assert_eq!(r[5], Value::Bool(true));
+        assert_eq!(r[6], Value::Text("héllo".into()));
+        assert_eq!(r[7], Value::Null);
+        assert_eq!(r[8], Value::Bytes(vec![0xDE, 0xAD]));
+        assert_eq!(r[9].to_string(), "2026-12-09");
+        assert_eq!(r[10].to_string(), "2026-12-09 10:11:12.500");
+        assert!(
+            matches!(&r[11], Value::Text(t) if t.starts_with("2026-12-09")),
+            "{:?}",
+            r[11]
+        );
+        assert_eq!(r[12].to_string(), "16:05:00");
+        assert_eq!(r[13], Value::Text("1 day 02:00:00".into()));
+        assert_eq!(
+            r[14],
+            Value::Text("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".into())
+        );
+        assert_eq!(r[15], Value::Text("{\"a\": 1}".into()));
+        assert_eq!(r[16], Value::Text("{1,2}".into()));
+        assert_eq!(r[17], Value::Text("ok".into()));
+        assert_eq!(r[18], Value::Text("NaN".into()));
+        assert_eq!(r[19], Value::Text("(1,2)".into()));
+        let s = rt
+            .block_on(d.execute("SELECT 1::int4 AS n, 'x'::varchar AS v, ARRAY[1] AS a"))
+            .unwrap();
+        let types: Vec<_> = s.columns.iter().map(|c| c.type_name.as_str()).collect();
+        assert_eq!(types, ["int4", "varchar", "int4[]"]);
+        exec(&rt, &*d, "DROP TYPE pg_mood");
+    }
+
+    #[test]
+    #[ignore = "needs docker compose"]
+    fn postgres_query_workspace() {
+        let rt = Runtime::new().unwrap();
+        let d = connect_pg(&rt, &cfg());
+        // RAISE NOTICE goes to Messages with the statement.
+        let script = "DO $$ BEGIN RAISE NOTICE 'hello %', 1; RAISE WARNING 'careful'; END $$;\n\
+                      SELECT 1;";
+        let parts = split(script, Engine::Postgres);
+        assert_eq!(parts.len(), 2);
+        let s = rt.block_on(d.execute(&script[parts[0].clone()])).unwrap();
+        assert_eq!(s.output, ["NOTICE: hello 1", "WARNING: careful"]);
+        // Several statements in one text: every result set, in order.
+        let mut first = rt.block_on(d.execute("SELECT 1; SELECT 'b', 2")).unwrap();
+        let next = first.next_result().unwrap();
+        assert_eq!(
+            rt.block_on(first.collect()).unwrap(),
+            [[Value::Text("1".into())]]
+        );
+        let second = rt.block_on(next).unwrap().unwrap();
+        assert_eq!(second.columns.len(), 2);
+        assert_eq!(
+            rt.block_on(second.collect()).unwrap(),
+            [[Value::Text("b".into()), Value::Text("2".into())]]
+        );
+        // Errors carry the server's words.
+        let e = run(&rt, &*d, "SELECT * FROM no_such_table").unwrap_err();
+        assert!(e.contains("42P01") && e.contains("no_such_table"), "{e}");
+        // Pages of rows.
+        deadlock_core::driver::set_page_size(100);
+        let mut big = rt
+            .block_on(d.execute("SELECT g FROM generate_series(1, 1050) g"))
+            .unwrap();
+        let page = rt.block_on(big.next_page()).unwrap().unwrap();
+        assert_eq!(page.len(), 100);
+        drop(big);
+        deadlock_core::driver::set_page_size(500);
+        assert_eq!(one(&rt, &*d, "SELECT 7"), Value::Int(7));
+        // Cancel stops a running statement; the session lives on.
+        let d2 = Arc::clone(&d);
+        let running = rt.spawn(async move {
+            let s = d2.execute("SELECT pg_sleep(30)").await?;
+            s.collect().await
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        rt.block_on(d.cancel()).unwrap();
+        let e = rt.block_on(running).unwrap().unwrap_err().to_string();
+        assert!(e.contains("57014"), "{e}");
+        assert_eq!(one(&rt, &*d, "SELECT 8"), Value::Int(8));
+        // The schema: current_schema(), switched with SET search_path, read back.
+        exec(&rt, &*d, "CREATE SCHEMA IF NOT EXISTS pgt_ws");
+        assert_eq!(
+            rt.block_on(d.current_schema()).unwrap().as_deref(),
+            Some("public")
+        );
+        let sql = deadlock_core::session_schema::switch_sql(Engine::Postgres, "pgt_ws").unwrap();
+        exec(&rt, &*d, &sql);
+        assert_eq!(
+            rt.block_on(d.current_schema()).unwrap().as_deref(),
+            Some("pgt_ws")
+        );
+        exec(&rt, &*d, "SET search_path TO public");
+        exec(&rt, &*d, "DROP SCHEMA pgt_ws");
+        // An empty statement runs.
+        assert!(run(&rt, &*d, "-- nothing").unwrap().is_empty());
+    }
+
+    /// Rows, what was printed before them, and what was printed while they streamed.
+    type Printed = (Vec<Vec<Value>>, Vec<String>, Vec<String>);
+
+    /// Reads every row, then what was printed while they streamed.
+    fn rows_and_trailing(
+        rt: &Runtime,
+        d: &dyn Driver,
+        sql: &str,
+        binds: &[(String, Option<String>)],
+    ) -> Result<Printed, String> {
+        rt.block_on(async {
+            let mut s = d
+                .execute_bound(sql, binds)
+                .await
+                .map_err(|e| e.to_string())?;
+            let head = std::mem::take(&mut s.output);
+            let mut rows = Vec::new();
+            while let Some(page) = s.next_page().await {
+                rows.extend(page.map_err(|e| e.to_string())?);
+            }
+            Ok((rows, head, s.trailing_output().await))
+        })
+    }
+
+    #[test]
+    #[ignore = "needs docker compose"]
+    fn postgres_notices_raised_while_rows_stream() {
+        let rt = Runtime::new().unwrap();
+        let d = connect_pg(&rt, &cfg());
+        exec(
+            &rt,
+            &*d,
+            "CREATE OR REPLACE FUNCTION pgt_say(n int) RETURNS int LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE NOTICE 'row %', n; RETURN n; END $$",
+        );
+        deadlock_core::driver::set_page_size(2);
+        let sql = "SELECT pgt_say(g) FROM generate_series(1, 3) g";
+        // Those read before the head arrived go with it, the rest after the rows: in
+        // order, all of them, once each.
+        let (rows, mut head, trailing) = rows_and_trailing(&rt, &*d, sql, &[]).unwrap();
+        assert_eq!(rows.len(), 3);
+        head.extend(trailing);
+        assert_eq!(head, ["NOTICE: row 1", "NOTICE: row 2", "NOTICE: row 3"]);
+        // Bound runs print the same way.
+        let binds = [("$1".to_owned(), Some("2".to_owned()))];
+        let sql = "SELECT pgt_say(g) FROM generate_series(1, $1) g";
+        let (rows, mut head, trailing) = rows_and_trailing(&rt, &*d, sql, &binds).unwrap();
+        assert_eq!(rows, [[Value::Int(1)], [Value::Int(2)]]);
+        head.extend(trailing);
+        assert_eq!(head, ["NOTICE: row 1", "NOTICE: row 2"]);
+        deadlock_core::driver::set_page_size(500);
+        // Notices before the next statement are its own, not these.
+        let s = rt.block_on(d.execute("SELECT 1")).unwrap();
+        assert!(s.output.is_empty(), "{:?}", s.output);
+        exec(&rt, &*d, "DROP FUNCTION pgt_say(int)");
+    }
+
+    #[test]
+    #[ignore = "needs docker compose"]
+    fn postgres_bind_variables() {
+        let rt = Runtime::new().unwrap();
+        let d = connect_pg(&rt, &cfg());
+        let b = |pairs: &[(&str, Option<&str>)]| -> Vec<(String, Option<String>)> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned)))
+                .collect()
+        };
+        exec(&rt, &*d, "DROP TABLE IF EXISTS pgt_binds");
+        exec(
+            &rt,
+            &*d,
+            "CREATE TABLE pgt_binds (id int PRIMARY KEY, name text, at date, \
+             price numeric(6,2), tags text[])",
+        );
+        // Values travel as parameters: a quote in one is data, not SQL.
+        let ins = "INSERT INTO pgt_binds VALUES ($1, $2, $3, $4, $5)";
+        let s = rt
+            .block_on(d.execute_bound(
+                ins,
+                &b(&[
+                    ("$1", Some("1")),
+                    ("$2", Some("O'Brien'); DROP TABLE pgt_binds; --")),
+                    ("$3", Some("2026-12-09")),
+                    ("$4", Some("12.50")),
+                    ("$5", Some("{a,b}")),
+                ]),
+            ))
+            .unwrap();
+        assert_eq!(s.affected_rows, Some(1));
+        rt.block_on(d.execute_bound(ins, &b(&[("$1", Some("2")), ("$2", None)])))
+            .unwrap();
+        // A gap in the numbers is fine: `$2` without `$1`, and `$7` with them.
+        let (rows, _, _) = rows_and_trailing(
+            &rt,
+            &*d,
+            "SELECT name, $7::int + 1 FROM pgt_binds WHERE id = $2::int",
+            &b(&[("$2", Some("1")), ("$7", Some("41"))]),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][1].to_string(), "42");
+        // Rows map by type as on unbound runs (numeric, dates, arrays as their text).
+        let (rows, _, _) = rows_and_trailing(
+            &rt,
+            &*d,
+            "SELECT id, name, at, price, tags, name IS NULL FROM pgt_binds \
+             WHERE id >= $1 ORDER BY id -- last line",
+            &b(&[("$1", Some("1"))]),
+        )
+        .unwrap();
+        assert_eq!(
+            rows[0],
+            [
+                Value::Int(1),
+                Value::Text("O'Brien'); DROP TABLE pgt_binds; --".into()),
+                Value::Date(chrono::NaiveDate::from_ymd_opt(2026, 12, 9).unwrap()),
+                Value::Decimal("12.50".into()),
+                Value::Text("{a,b}".into()),
+                Value::Bool(false),
+            ]
+        );
+        assert_eq!(rows[1][1], Value::Null);
+        assert_eq!(rows[1][5], Value::Bool(true));
+        // RETURNING through the wrapper; a WITH that writes runs as it is.
+        let (rows, _, _) = rows_and_trailing(
+            &rt,
+            &*d,
+            "UPDATE pgt_binds SET price = $2 WHERE id = $1 RETURNING price",
+            &b(&[("$1", Some("2")), ("$2", Some("3.5"))]),
+        )
+        .unwrap();
+        assert_eq!(rows, [[Value::Decimal("3.50".into())]]);
+        let (rows, _, _) = rows_and_trailing(
+            &rt,
+            &*d,
+            "WITH gone AS (DELETE FROM pgt_binds WHERE id = $1 RETURNING id, name) \
+             SELECT id, name FROM gone",
+            &b(&[("$1", Some("2"))]),
+        )
+        .unwrap();
+        assert_eq!(rows, [[Value::Int(2), Value::Null]]);
+        // A value the type refuses is the server's error.
+        let e = rows_and_trailing(
+            &rt,
+            &*d,
+            "SELECT * FROM pgt_binds WHERE id = $1",
+            &b(&[("$1", Some("one"))]),
+        )
+        .unwrap_err();
+        assert!(e.contains("22P02"), "{e}");
+        // Paged like any result.
+        deadlock_core::driver::set_page_size(10);
+        let mut s = rt
+            .block_on(d.execute_bound(
+                "SELECT g FROM generate_series(1, $1::int) g",
+                &b(&[("$1", Some("25"))]),
+            ))
+            .unwrap();
+        assert_eq!(rt.block_on(s.next_page()).unwrap().unwrap().len(), 10);
+        drop(s);
+        deadlock_core::driver::set_page_size(500);
+        assert_eq!(one(&rt, &*d, "SELECT 9"), Value::Int(9));
+        // Read-only sessions refuse bound writes before sending.
+        let ro = connect_pg(
+            &rt,
+            &ConnectionConfig {
+                read_only: true,
+                ..cfg()
+            },
+        );
+        let e = rt
+            .block_on(ro.execute_bound(
+                "DELETE FROM pgt_binds WHERE id = $1",
+                &b(&[("$1", Some("1"))]),
+            ))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("read-only"), "{e}");
+        exec(&rt, &*d, "DROP TABLE pgt_binds");
+    }
+
+    #[test]
+    #[ignore = "needs docker compose"]
+    fn postgres_manual_transactions() {
+        let rt = Runtime::new().unwrap();
+        let d = connect_pg(&rt, &cfg());
+        let other = connect_pg(&rt, &cfg());
+        exec(&rt, &*d, "DROP TABLE IF EXISTS pg_tx");
+        exec(&rt, &*d, "CREATE TABLE pg_tx (id int PRIMARY KEY)");
+        rt.block_on(d.set_auto_commit(false)).unwrap();
+        // A read opens a block with nothing to commit.
+        exec(&rt, &*d, "SELECT 1");
+        assert!(!rt.block_on(d.transaction_open()).unwrap());
+        exec(&rt, &*d, "INSERT INTO pg_tx VALUES (1)");
+        exec(&rt, &*d, "INSERT INTO pg_tx VALUES (2)");
+        assert!(rt.block_on(d.transaction_open()).unwrap());
+        assert_eq!(
+            one(&rt, &*other, "SELECT count(*) FROM pg_tx"),
+            Value::Int(0)
+        );
+        // DDL is transactional too.
+        exec(&rt, &*d, "CREATE TABLE pg_tx2 (a int)");
+        rt.block_on(d.end_transaction(false)).unwrap();
+        assert!(!rt.block_on(d.transaction_open()).unwrap());
+        assert_eq!(one(&rt, &*d, "SELECT count(*) FROM pg_tx"), Value::Int(0));
+        assert!(run(&rt, &*d, "SELECT * FROM pg_tx2").is_err());
+        exec(&rt, &*d, "ROLLBACK");
+        // A failed statement leaves the block waiting for a rollback.
+        exec(&rt, &*d, "INSERT INTO pg_tx VALUES (3)");
+        assert!(run(&rt, &*d, "INSERT INTO pg_tx VALUES (3)").is_err());
+        assert!(rt.block_on(d.transaction_open()).unwrap());
+        exec(&rt, &*d, "ROLLBACK");
+        exec(&rt, &*d, "INSERT INTO pg_tx VALUES (4)");
+        rt.block_on(d.end_transaction(true)).unwrap();
+        assert_eq!(
+            one(&rt, &*other, "SELECT count(*) FROM pg_tx"),
+            Value::Int(1)
+        );
+        // VACUUM cannot run in a block: Manual mode opens none for it.
+        exec(&rt, &*d, "VACUUM pg_tx");
+        // Back to Auto commits what is open.
+        exec(&rt, &*d, "INSERT INTO pg_tx VALUES (5)");
+        rt.block_on(d.set_auto_commit(true)).unwrap();
+        assert_eq!(
+            one(&rt, &*other, "SELECT count(*) FROM pg_tx"),
+            Value::Int(2)
+        );
+        exec(&rt, &*d, "INSERT INTO pg_tx VALUES (6)");
+        assert_eq!(
+            one(&rt, &*other, "SELECT count(*) FROM pg_tx"),
+            Value::Int(3)
+        );
+        exec(&rt, &*d, "DROP TABLE pg_tx");
+    }
+
+    #[test]
+    #[ignore = "needs docker compose"]
+    fn postgres_read_only_and_tls() {
+        let rt = Runtime::new().unwrap();
+        let ro = ConnectionConfig {
+            read_only: true,
+            ..cfg()
+        };
+        let d = connect_pg(&rt, &ro);
+        let e = run(&rt, &*d, "CREATE TABLE pg_ro (a int)").unwrap_err();
+        assert!(e.contains("read-only"), "{e}");
+        // The server refuses what the classifier lets through.
+        let e = run(&rt, &*d, "SELECT nextval('no_seq')").unwrap_err();
+        assert!(!e.is_empty());
+        let e = run(&rt, &*d, "SET default_transaction_read_only = off").unwrap_err();
+        assert!(e.contains("read-only"), "{e}");
+        assert_eq!(
+            rt.block_on(d.classify("DELETE FROM t")).unwrap().kind,
+            Kind::Write
+        );
+        // The image serves no TLS: Prefer falls back to plain, Require fails.
+        for (encryption, ok) in [
+            (Encryption::Off, true),
+            (Encryption::Prefer, true),
+            (Encryption::Require, false),
+        ] {
+            let c = ConnectionConfig {
+                encryption,
+                ..cfg()
+            };
+            assert_eq!(
+                rt.block_on(connect(&c, PASSWORD)).is_ok(),
+                ok,
+                "{encryption:?}"
+            );
+        }
+        let e = rt
+            .block_on(connect(&cfg(), "wrong"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("28P01"), "{e}");
+    }
+
+    /// The `postgres-tls` service: TLS only, a certificate for `localhost` from a test
+    /// CA nobody trusts. `docker compose up -d --wait postgres-tls`.
+    #[test]
+    #[ignore = "needs docker compose"]
+    fn postgres_encryption_against_a_tls_server() {
+        let rt = Runtime::new().unwrap();
+        let tls = |encryption, host: &str| ConnectionConfig {
+            encryption,
+            host: host.into(),
+            ..config(Engine::Postgres, 5433, "deadlock")
+        };
+        // Off sends no TLS, and the server takes TCP sign-ins over TLS only.
+        let e = rt
+            .block_on(connect(&tls(Encryption::Off, "127.0.0.1"), PASSWORD))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("28000") && e.contains("no encryption"), "{e}");
+        // Prefer and Require encrypt without checking the certificate.
+        for encryption in [Encryption::Prefer, Encryption::Require] {
+            let d = connect_pg(&rt, &tls(encryption, "127.0.0.1"));
+            assert_eq!(
+                one(
+                    &rt,
+                    &*d,
+                    "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+                ),
+                Value::Bool(true),
+                "{encryption:?}"
+            );
+        }
+        // Verify certificate refuses the untrusted CA, whatever the host name.
+        for host in ["localhost", "127.0.0.1"] {
+            let e = rt
+                .block_on(connect(&tls(Encryption::VerifyCertificate, host), PASSWORD))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(e.contains("not signed by a trusted"), "{host}: {e}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs docker compose"]
+    fn postgres_heals_and_keeps_the_schema() {
+        let rt = Runtime::new().unwrap();
+        let d = connect_pg(&rt, &cfg());
+        let killer = connect_pg(&rt, &cfg());
+        exec(&rt, &*d, "CREATE SCHEMA IF NOT EXISTS pgt_heal");
+        exec(&rt, &*d, "SET search_path TO \"pgt_heal\"");
+        let pid = d.session_id().unwrap();
+        exec(
+            &rt,
+            &*killer,
+            &format!("SELECT pg_terminate_backend({pid})"),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // A read runs again on the new session, with the schema set again.
+        assert_eq!(
+            one(&rt, &*d, "SELECT current_schema()::text"),
+            Value::Text("pgt_heal".into())
+        );
+        assert_ne!(d.session_id(), Some(pid));
+        exec(&rt, &*d, "SET search_path TO public");
+        exec(&rt, &*d, "DROP SCHEMA pgt_heal");
+    }
+
+    #[test]
+    #[ignore = "needs docker compose"]
+    fn postgres_browses_schema() {
+        let rt = Runtime::new().unwrap();
+        let d = connect_pg(&rt, &cfg());
+        for sql in [
+            "DROP SCHEMA IF EXISTS pgt_tree CASCADE",
+            "CREATE SCHEMA pgt_tree",
+            "CREATE TABLE pgt_tree.customers (id serial PRIMARY KEY, name varchar(40))",
+            "CREATE TABLE pgt_tree.orders (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \
+             customer_id int REFERENCES pgt_tree.customers(id), total numeric(12,2), \
+             at timestamptz)",
+            "CREATE VIEW pgt_tree.totals AS SELECT customer_id, sum(total) s FROM pgt_tree.orders \
+             GROUP BY customer_id",
+            "CREATE MATERIALIZED VIEW pgt_tree.mv AS SELECT count(*) n FROM pgt_tree.orders",
+            "CREATE SEQUENCE pgt_tree.seq",
+            "CREATE FUNCTION pgt_tree.add(a int, b int) RETURNS int LANGUAGE sql AS $$ SELECT a + b $$",
+            "CREATE FUNCTION pgt_tree.add(a text) RETURNS text LANGUAGE sql AS $$ SELECT a $$",
+            "CREATE PROCEDURE pgt_tree.tidy() LANGUAGE sql AS $$ SELECT 1 $$",
+            "CREATE FUNCTION pgt_tree.audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+            "CREATE TRIGGER audit BEFORE INSERT ON pgt_tree.orders FOR EACH ROW EXECUTE FUNCTION pgt_tree.audit()",
+            "CREATE TRIGGER audit BEFORE INSERT ON pgt_tree.customers FOR EACH ROW EXECUTE FUNCTION pgt_tree.audit()",
+            "CREATE TYPE pgt_tree.mood AS ENUM ('ok')",
+            "CREATE DOMAIN pgt_tree.cents AS int CHECK (VALUE >= 0)",
+            "CREATE TABLE pgt_tree.events (at date) PARTITION BY RANGE (at)",
+            "CREATE TABLE pgt_tree.events_2026 PARTITION OF pgt_tree.events \
+             FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+        ] {
+            exec(&rt, &*d, sql);
+        }
+        let schemas = rt.block_on(d.children(&path(&[]))).unwrap();
+        assert_eq!(schemas[0].name, "public");
+        let catalog = schemas.iter().find(|s| s.name == "pg_catalog").unwrap();
+        assert!(catalog.system);
+        let tree = schemas.iter().position(|s| s.name == "pgt_tree").unwrap();
+        assert!(!schemas[tree].system);
+        assert!(tree < schemas.iter().position(|s| s.system).unwrap());
+        let groups = rt.block_on(d.children(&path(&["pgt_tree"]))).unwrap();
+        let names: Vec<_> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Tables",
+                "Views",
+                "Materialized views",
+                "Sequences",
+                "Procedures",
+                "Functions",
+                "Triggers",
+                "Types"
+            ]
+        );
+        let list = |g: usize| -> Vec<String> {
+            groups[g]
+                .children
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|n| n.name.clone())
+                .collect()
+        };
+        assert_eq!(list(0), ["customers", "events", "events_2026", "orders"]);
+        let tables = groups[0].children.as_ref().unwrap();
+        let details: Vec<_> = tables.iter().map(|t| t.detail.as_str()).collect();
+        assert_eq!(details, ["", "partitioned", "partition of events", ""]);
+        // Sequences owned by serial columns list; identity ones do not.
+        assert_eq!(list(3), ["customers_id_seq", "seq"]);
+        assert_eq!(list(4), ["tidy()"]);
+        assert_eq!(list(5), ["add(integer, integer)", "add(text)", "audit()"]);
+        assert_eq!(list(6), ["audit on customers", "audit on orders"]);
+        assert_eq!(list(7), ["cents", "mood"]);
+        let orders = &groups[0].children.as_ref().unwrap()[3];
+        let cols = orders.children.as_ref().unwrap();
+        assert!(cols[0].primary_key && cols[0].detail == "bigint");
+        assert!(cols[1].foreign_key);
+        assert_eq!(cols[2].detail, "numeric(12,2)");
+        assert_eq!(cols[3].detail, "timestamp with time zone");
+        let trig = cols.last().unwrap();
+        assert_eq!(trig.name, "Triggers");
+        assert_eq!(groups[1].children.as_ref().unwrap()[0].kind, NodeKind::View);
+        let direct = rt
+            .block_on(d.children(&path(&["pgt_tree", "Tables", "customers"])))
+            .unwrap();
+        assert_eq!(direct[1].detail, "character varying(40)");
+        let diagram = rt.block_on(d.diagram("pgt_tree")).unwrap();
+        assert_eq!(diagram.tables.len(), 4);
+        assert_eq!(diagram.links.len(), 1);
+        assert_eq!(diagram.links[0].from, "orders");
+        exec(&rt, &*d, "DROP SCHEMA pgt_tree CASCADE");
+        let _ = AtomicBool::new(false);
+    }
+
+    mod data {
+        use std::collections::BTreeMap;
+
+        use deadlock_core::edit::{self, Change, ChangeKind, Edit, TableRef, parse_input};
+
+        use super::*;
+
+        fn t(name: &str) -> TableRef {
+            TableRef {
+                database: "public".into(),
+                table: name.into(),
+            }
+        }
+
+        #[test]
+        #[ignore = "needs docker compose"]
+        fn postgres_edits_rows_by_key_and_ctid() {
+            let rt = Runtime::new().unwrap();
+            let d = connect_pg(&rt, &cfg());
+            for sql in [
+                "DROP TABLE IF EXISTS pge_keyed, pge_bare",
+                "CREATE TABLE pge_keyed (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \
+                 name text NOT NULL, ok boolean, raw bytea, at timestamp, amount numeric(8,2), \
+                 tags text[], doc jsonb, total numeric GENERATED ALWAYS AS (amount * 2) STORED)",
+                "CREATE TABLE pge_bare (a int, b text)",
+                "INSERT INTO pge_bare VALUES (1, 'x'), (1, 'x')",
+            ] {
+                exec(&rt, &*d, sql);
+            }
+            let keyed = t("pge_keyed");
+            let info = rt.block_on(d.table_info(&keyed)).unwrap();
+            assert!(info.postgres && info.read_only_reason().is_none());
+            assert_eq!(info.key, Some(vec![0]));
+            let col = |n: &str| info.columns.iter().find(|c| c.name == n).unwrap();
+            assert!(col("id").generated && col("id").auto_increment);
+            assert!(col("total").generated);
+            assert_eq!(col("amount").data_type, "decimal");
+            assert_eq!(col("amount").column_type, "numeric(8,2)");
+            assert!(parse_input(col("amount"), "1234567.1").is_err());
+            // Insert, then update and delete by the key.
+            let values: Vec<Edit> = info
+                .columns
+                .iter()
+                .map(|c| match c.name.as_str() {
+                    "name" => Edit::Value(Value::Text("it's \\ a".into())),
+                    "ok" => Edit::Value(Value::Bool(true)),
+                    "raw" => Edit::Value(Value::Bytes(vec![0, 0xFF])),
+                    "at" => Edit::Value(parse_input(c, "2026-12-09 10:11:12").unwrap()),
+                    "amount" => Edit::Value(parse_input(c, "12.50").unwrap()),
+                    "tags" => Edit::Value(Value::Text("{a,b}".into())),
+                    "doc" => Edit::Value(parse_input(c, "{\"k\": [1]}").unwrap()),
+                    _ => Edit::Default,
+                })
+                .collect();
+            let insert = Change {
+                kind: ChangeKind::Insert,
+                sql: edit::insert_sql(&keyed, &info, &values).unwrap(),
+            };
+            rt.block_on(d.apply(&[insert], true)).unwrap();
+            let select = edit::select_sql(&keyed, &info, "", "").unwrap();
+            let row = run(&rt, &*d, &select).unwrap().remove(0);
+            assert_eq!(row[1], Value::Text("it's \\ a".into()));
+            assert_eq!(row[3], Value::Bytes(vec![0, 0xFF]));
+            assert_eq!(row[5], Value::Decimal("12.50".into()));
+            assert_eq!(row[8], Value::Decimal("25.00".into()));
+            let set = BTreeMap::from([(2, Edit::Value(Value::Bool(false)))]);
+            let update = Change {
+                kind: ChangeKind::Update,
+                sql: edit::update_sql(&keyed, &info, &row, &set).unwrap(),
+            };
+            rt.block_on(d.apply(std::slice::from_ref(&update), true))
+                .unwrap();
+            assert_eq!(
+                one(&rt, &*d, "SELECT ok FROM pge_keyed"),
+                Value::Bool(false)
+            );
+            // A change touching no row undoes the whole submit.
+            let gone = Change {
+                kind: ChangeKind::Delete,
+                sql: "delete from pge_keyed where id = -1".into(),
+            };
+            let e = rt
+                .block_on(d.apply(&[update.clone(), gone], true))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("touched 0 rows"), "{e}");
+            // Manual mode: the changes stay in the session's block.
+            rt.block_on(d.set_auto_commit(false)).unwrap();
+            let delete = Change {
+                kind: ChangeKind::Delete,
+                sql: edit::delete_sql(&keyed, &info, &row).unwrap(),
+            };
+            rt.block_on(d.apply(&[delete], false)).unwrap();
+            assert!(rt.block_on(d.transaction_open()).unwrap());
+            rt.block_on(d.end_transaction(false)).unwrap();
+            rt.block_on(d.set_auto_commit(true)).unwrap();
+            assert_eq!(
+                one(&rt, &*d, "SELECT count(*) FROM pge_keyed"),
+                Value::Int(1)
+            );
+            // No key: rows by ctid, one of two equal rows.
+            let bare = t("pge_bare");
+            let info = rt.block_on(d.table_info(&bare)).unwrap();
+            assert_eq!(info.columns.last().unwrap().name, "ctid");
+            assert!(info.key_note().is_some());
+            let rows = run(
+                &rt,
+                &*d,
+                &edit::select_sql(&bare, &info, "", &info.key_order().unwrap()).unwrap(),
+            )
+            .unwrap();
+            let set = BTreeMap::from([(1, Edit::Value(Value::Text("y".into())))]);
+            let update = Change {
+                kind: ChangeKind::Update,
+                sql: edit::update_sql(&bare, &info, &rows[0], &set).unwrap(),
+            };
+            rt.block_on(d.apply(&[update], true)).unwrap();
+            assert_eq!(
+                one(&rt, &*d, "SELECT count(*) FROM pge_bare WHERE b = 'y'"),
+                Value::Int(1)
+            );
+            // Paging and the filter fields.
+            let page = edit::page_sql(
+                &edit::select_sql(&bare, &info, "a = 1", "b").unwrap(),
+                false,
+                1,
+                1,
+            );
+            assert_eq!(run(&rt, &*d, &page).unwrap().len(), 1);
+            let count = edit::count_sql(&bare, &info, "b = $$x$$", None).unwrap();
+            assert_eq!(one(&rt, &*d, &count), Value::Int(1));
+            // Views open read-only.
+            exec(
+                &rt,
+                &*d,
+                "CREATE OR REPLACE VIEW pge_v AS SELECT * FROM pge_bare",
+            );
+            let v = rt.block_on(d.table_info(&t("pge_v"))).unwrap();
+            assert!(v.view && v.read_only_reason().is_some());
+            exec(&rt, &*d, "DROP VIEW pge_v");
+            exec(&rt, &*d, "DROP TABLE pge_keyed, pge_bare");
+        }
+    }
+
+    mod structure {
+        use deadlock_core::edit::TableRef;
+        use deadlock_core::structure::{
+            IndexKind, IndexPart, NewColumn, NewForeignKey, NewIndex, NewTable, Position,
+            add_check_sql, add_column_sql, add_foreign_key_sql, add_index_sql, create_table_sql,
+            drop_column_sql, drop_foreign_key_sql, drop_index_sql, drop_table_sql,
+            modify_column_sql, rename_table_sql, truncate_table_sql,
+        };
+
+        use super::*;
+
+        fn t(name: &str) -> TableRef {
+            TableRef {
+                database: "public".into(),
+                table: name.into(),
+            }
+        }
+
+        fn all(rt: &Runtime, d: &dyn Driver, statements: &[String]) {
+            for s in statements {
+                exec(rt, d, s);
+            }
+        }
+
+        #[test]
+        #[ignore = "needs docker compose"]
+        fn postgres_table_structure() {
+            let rt = Runtime::new().unwrap();
+            let d = connect_pg(&rt, &cfg());
+            for sql in [
+                "DROP TABLE IF EXISTS pgs_lines, pgs_items, pgs_orders, pgs_new CASCADE",
+                "CREATE TABLE pgs_orders (id serial PRIMARY KEY, code varchar(20) UNIQUE, \
+                 total numeric(10,2) DEFAULT 0 NOT NULL CHECK (total >= 0), \
+                 note text COLLATE \"C\", created timestamptz DEFAULT now())",
+                "COMMENT ON TABLE pgs_orders IS 'Orders'",
+                "COMMENT ON COLUMN pgs_orders.code IS 'it''s the code'",
+                "CREATE INDEX pgs_orders_lower ON pgs_orders (lower(code), created DESC)",
+                "CREATE TABLE pgs_lines (id int GENERATED BY DEFAULT AS IDENTITY, \
+                 order_id int REFERENCES pgs_orders(id) ON DELETE CASCADE, qty int, \
+                 doubled int GENERATED ALWAYS AS (qty * 2) STORED, PRIMARY KEY (id))",
+            ] {
+                exec(&rt, &*d, sql);
+            }
+            let read = |name: &str| rt.block_on(d.structure(&t(name))).unwrap();
+            let s = read("pgs_orders");
+            assert!(s.postgres && !s.view);
+            let col = |n: &str| s.columns.iter().find(|c| c.name == n).unwrap().clone();
+            assert!(col("id").primary_key);
+            assert_eq!(
+                col("id").default.as_deref(),
+                Some("nextval('pgs_orders_id_seq'::regclass)")
+            );
+            assert_eq!(col("code").column_type, "character varying(20)");
+            assert_eq!(col("code").comment, "it's the code");
+            assert_eq!(col("note").collation.as_deref(), Some("C"));
+            assert!(!col("total").nullable);
+            assert_eq!(s.facts.comment, "Orders");
+            let pk = s.indexes.iter().find(|i| i.primary).unwrap();
+            assert_eq!(pk.constraint.as_deref(), Some("pgs_orders_pkey"));
+            let lower = s
+                .indexes
+                .iter()
+                .find(|i| i.name == "pgs_orders_lower")
+                .unwrap();
+            assert!(lower.parts[0].expression && lower.parts[1].descending);
+            assert_eq!(lower.parts[1].column, "created");
+            assert_eq!(s.checks.len(), 1);
+            assert_eq!(s.checks[0].condition, "total >= 0::numeric");
+            assert_eq!(s.referenced_by.len(), 1);
+            assert_eq!(s.referenced_by[0].on_delete, "cascade");
+            assert!(
+                s.ddl.starts_with("CREATE TABLE \"public\".\"pgs_orders\""),
+                "{}",
+                s.ddl
+            );
+            assert!(s.ddl.contains("CREATE INDEX pgs_orders_lower"), "{}", s.ddl);
+            assert!(s.ddl.contains("COMMENT ON COLUMN"), "{}", s.ddl);
+            // The DDL builds the same table again.
+            exec(&rt, &*d, "DROP TABLE IF EXISTS pgs_copy");
+            let copy = s
+                .ddl
+                .replace("\"pgs_orders\"", "\"pgs_copy\"")
+                .replace("pgs_orders_lower", "pgs_copy_lower")
+                .replace("pgs_orders_pkey", "pgs_copy_pkey")
+                .replace("pgs_orders_code_key", "pgs_copy_code_key")
+                .replace("pgs_orders_total_check", "pgs_copy_total_check");
+            for stmt in split(&copy, Engine::Postgres) {
+                exec(&rt, &*d, &copy[stmt]);
+            }
+            exec(&rt, &*d, "DROP TABLE pgs_copy");
+            let lines = read("pgs_lines");
+            let doubled = lines.columns.iter().find(|c| c.name == "doubled").unwrap();
+            assert_eq!(
+                doubled.generated.as_ref().unwrap().expression,
+                "((qty * 2))"
+            );
+            assert_eq!(lines.foreign_keys[0].to.table, "pgs_orders");
+            assert!(lines.columns[1].foreign_key);
+            assert!(lines.columns[0].extra.contains("identity"));
+
+            // Add, edit and drop columns.
+            let tab = t("pgs_orders");
+            let c = NewColumn {
+                name: "qty".into(),
+                data_type: "integer".into(),
+                default: "1".into(),
+                comment: "how many".into(),
+                ..NewColumn::default()
+            };
+            all(&rt, &*d, &add_column_sql(&tab, &c, &s).unwrap());
+            let s = read("pgs_orders");
+            let old = s.columns.iter().find(|c| c.name == "code").unwrap().clone();
+            let mut n = NewColumn::from_existing(&old, &s);
+            assert_eq!(
+                (n.data_type.as_str(), n.length.as_str()),
+                ("character varying", "20")
+            );
+            assert!(modify_column_sql(&tab, &old, &n, &s).unwrap().is_empty());
+            n.name = "Code".into();
+            n.length = "40".into();
+            n.nullable = false;
+            n.default = "x".into();
+            n.comment = "renamed".into();
+            exec(
+                &rt,
+                &*d,
+                "UPDATE pgs_orders SET code = 'a' WHERE code IS NULL",
+            );
+            all(&rt, &*d, &modify_column_sql(&tab, &old, &n, &s).unwrap());
+            let s = read("pgs_orders");
+            let c = s.columns.iter().find(|c| c.name == "Code").unwrap();
+            assert_eq!(c.column_type, "character varying(40)");
+            assert!(!c.nullable);
+            assert_eq!(c.default.as_deref(), Some("'x'::character varying"));
+            assert_eq!(c.comment, "renamed");
+            // The round trip restates nothing.
+            let again = NewColumn::from_existing(c, &s);
+            assert!(modify_column_sql(&tab, c, &again, &s).unwrap().is_empty());
+            let mut moved = again.clone();
+            moved.position = Position::First;
+            assert!(modify_column_sql(&tab, c, &moved, &s).is_err());
+            // Identity on and off.
+            let qty = s.columns.iter().find(|c| c.name == "qty").unwrap().clone();
+            let mut ident = NewColumn::from_existing(&qty, &s);
+            ident.auto_increment = true;
+            all(
+                &rt,
+                &*d,
+                &modify_column_sql(&tab, &qty, &ident, &s).unwrap(),
+            );
+            let s = read("pgs_orders");
+            let qty = s.columns.iter().find(|c| c.name == "qty").unwrap().clone();
+            assert!(qty.extra.contains("identity"), "{qty:?}");
+            let mut plain = NewColumn::from_existing(&qty, &s);
+            plain.auto_increment = false;
+            all(
+                &rt,
+                &*d,
+                &modify_column_sql(&tab, &qty, &plain, &s).unwrap(),
+            );
+            exec(&rt, &*d, &drop_column_sql(&tab, "qty", &s));
+
+            // Indexes, keys and checks.
+            let s = read("pgs_orders");
+            let ix = NewIndex {
+                name: String::new(),
+                kind: IndexKind::Unique,
+                parts: vec![IndexPart {
+                    column: "Code".into(),
+                    ..IndexPart::default()
+                }],
+            };
+            exec(&rt, &*d, &add_index_sql(&tab, &ix, &s).unwrap());
+            exec(
+                &rt,
+                &*d,
+                &add_check_sql(&tab, "pos", "total < 1000000", &s).unwrap(),
+            );
+            let s = read("pgs_orders");
+            assert!(s.checks.iter().any(|c| c.name == "pos"));
+            exec(&rt, &*d, &s.drop_constraint_sql(&tab, "pos"));
+            let made = s
+                .indexes
+                .iter()
+                .find(|i| {
+                    i.unique && !i.primary && i.parts[0].column == "Code" && i.constraint.is_none()
+                })
+                .unwrap();
+            exec(&rt, &*d, &drop_index_sql(&tab, made, &s));
+            let unique = s
+                .indexes
+                .iter()
+                .find(|i| i.constraint.as_deref() == Some("pgs_orders_code_key"))
+                .unwrap();
+            exec(&rt, &*d, &drop_index_sql(&tab, unique, &s));
+            let lines = read("pgs_lines");
+            let k = NewForeignKey {
+                name: "pgs_lines_again".into(),
+                columns: vec!["order_id".into()],
+                ref_table: t("pgs_orders"),
+                ref_columns: vec!["id".into()],
+                on_delete: "set null".into(),
+                on_update: "no action".into(),
+            };
+            exec(
+                &rt,
+                &*d,
+                &add_foreign_key_sql(&t("pgs_lines"), &k, &lines).unwrap(),
+            );
+            exec(
+                &rt,
+                &*d,
+                &drop_foreign_key_sql(&t("pgs_lines"), "pgs_lines_again", &lines),
+            );
+
+            // Rename, truncate, drop.
+            let s = read("pgs_orders");
+            exec(&rt, &*d, &rename_table_sql(&tab, "pgs_items", &s).unwrap());
+            let items = t("pgs_items");
+            // Keys of other tables refuse a truncate, as on MySQL.
+            let e = run(&rt, &*d, &truncate_table_sql(&items, &s)).unwrap_err();
+            assert!(e.contains("0A000"), "{e}");
+            exec(&rt, &*d, &truncate_table_sql(&t("pgs_lines"), &s));
+            exec(&rt, &*d, &drop_table_sql(&items, true, &s));
+            assert!(read("pgs_lines").foreign_keys.is_empty());
+
+            // New table.
+            let new = NewTable {
+                name: "pgs_new".into(),
+                columns: vec![
+                    NewColumn {
+                        name: "id".into(),
+                        data_type: "bigint".into(),
+                        auto_increment: true,
+                        ..NewColumn::default()
+                    },
+                    NewColumn {
+                        name: "line".into(),
+                        data_type: "integer".into(),
+                        ..NewColumn::default()
+                    },
+                    NewColumn {
+                        name: "at".into(),
+                        data_type: "timestamp with time zone".into(),
+                        length: "3".into(),
+                        default: "now()".into(),
+                        nullable: true,
+                        comment: "when".into(),
+                        ..NewColumn::default()
+                    },
+                ],
+                primary_key: vec!["line".into(), "id".into()],
+                comment: "New".into(),
+                ..NewTable::default()
+            };
+            all(
+                &rt,
+                &*d,
+                &create_table_sql("public", &new, &read("pgs_lines")).unwrap(),
+            );
+            let s = read("pgs_new");
+            assert_eq!(s.columns[2].column_type, "timestamp(3) with time zone");
+            assert_eq!(s.facts.comment, "New");
+            let pk = s.indexes.iter().find(|i| i.primary).unwrap();
+            let cols: Vec<_> = pk.parts.iter().map(|p| p.column.as_str()).collect();
+            assert_eq!(cols, ["line", "id"]);
+            exec(&rt, &*d, "DROP TABLE pgs_new, pgs_lines");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs docker compose"]
+    fn postgres_explains() {
+        let rt = Runtime::new().unwrap();
+        let d = connect_pg(&rt, &cfg());
+        exec(&rt, &*d, "DROP TABLE IF EXISTS pgx");
+        exec(&rt, &*d, "CREATE TABLE pgx (id int PRIMARY KEY, v int)");
+        exec(
+            &rt,
+            &*d,
+            "INSERT INTO pgx SELECT g, g % 7 FROM generate_series(1, 1000) g",
+        );
+        exec(&rt, &*d, "ANALYZE pgx");
+        let p = rt
+            .block_on(d.explain(
+                "SELECT * FROM pgx a JOIN pgx b ON a.v = b.id WHERE a.id < 10",
+                false,
+            ))
+            .unwrap();
+        assert!(!p.measured && p.cost.is_some());
+        assert_eq!(p.database.as_deref(), Some("public"));
+        assert!(p.walk().len() >= 2);
+        let m = rt
+            .block_on(d.explain("SELECT count(*) FROM pgx WHERE v = 3", true))
+            .unwrap();
+        assert!(m.measured && m.execution_ms.is_some() && m.planning_ms.is_some());
+        assert!(m.walk().iter().any(|(_, n)| n.actual_rows.is_some()));
+        assert_eq!(m.rows_returned, Some(1.));
+        // A measured write runs.
+        rt.block_on(d.explain("DELETE FROM pgx WHERE id = 1", true))
+            .unwrap();
+        assert_eq!(one(&rt, &*d, "SELECT count(*) FROM pgx"), Value::Int(999));
+        exec(&rt, &*d, "DROP TABLE pgx");
+    }
+
+    mod objects {
+        use deadlock_core::objects::{
+            ApplyOutcome, ChangePlan, FinalState, Flavor, ObjectDefinition, ObjectKind, ObjectRef,
+            Properties, StepStatus, Timing, TriggerEvent, ViewCheck, drop_plan, plan, rename_plan,
+            template,
+        };
+
+        use super::*;
+
+        fn apply(rt: &Runtime, d: &dyn Driver, p: &ChangePlan) -> ApplyOutcome {
+            rt.block_on(d.apply_object(p, None)).unwrap()
+        }
+
+        fn load(rt: &Runtime, d: &dyn Driver, name: &str, kind: ObjectKind) -> ObjectDefinition {
+            rt.block_on(d.object(&ObjectRef::new("pgo", name, kind)))
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+        }
+
+        fn changed(rt: &Runtime, d: &dyn Driver, p: &ChangePlan) {
+            let out = apply(rt, d, p);
+            assert_eq!(out.state, FinalState::Changed, "{out:?}\n{}", p.preview());
+        }
+
+        #[test]
+        #[ignore = "needs docker compose"]
+        fn postgres_manages_objects() {
+            let rt = Runtime::new().unwrap();
+            let d = connect_pg(&rt, &cfg());
+            let d = &*d;
+            for sql in [
+                "DROP SCHEMA IF EXISTS pgo CASCADE",
+                "CREATE SCHEMA pgo",
+                "CREATE TABLE pgo.orders (id int PRIMARY KEY, total int)",
+                "CREATE FUNCTION pgo.stamp() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN NEW.total := coalesce(NEW.total, 0); RETURN NEW; END $$",
+            ] {
+                exec(&rt, d, sql);
+            }
+            assert_eq!(d.object_flavor(), Some(Flavor::Postgres));
+            let f = Flavor::Postgres;
+
+            // Views: create, replace, rename, drop.
+            let mut v = template(f, ObjectKind::View, "pgo");
+            v.object.name = "Totals".into();
+            if let Properties::View(p) = &mut v.props {
+                p.query = "SELECT id, total FROM pgo.orders".into();
+                p.check = ViewCheck::Local;
+            }
+            changed(&rt, d, &plan(f, None, &v).unwrap());
+            let def = load(&rt, d, "totals", ObjectKind::View);
+            let Properties::View(vp) = &def.props else {
+                panic!()
+            };
+            assert_eq!(vp.check, ViewCheck::Local);
+            let mut draft = def.draft();
+            if let Properties::View(p) = &mut draft.props {
+                p.query = "SELECT id, total, total * 2 AS twice FROM pgo.orders".into();
+            }
+            let p = plan(f, Some(&def), &draft).unwrap();
+            assert!(p.atomic && p.verb() == "CREATE OR REPLACE");
+            changed(&rt, d, &p);
+            changed(
+                &rt,
+                d,
+                &rename_plan(&load(&rt, d, "totals", ObjectKind::View), "sums").unwrap(),
+            );
+            let def = load(&rt, d, "sums", ObjectKind::View);
+            assert!(
+                def.source
+                    .starts_with("CREATE OR REPLACE VIEW \"pgo\".\"sums\""),
+                "{}",
+                def.source
+            );
+            // A failing replace changes nothing.
+            let mut bad = def.draft();
+            if let Properties::View(p) = &mut bad.props {
+                p.query = "SELECT id FROM pgo.orders".into();
+            }
+            let out = apply(&rt, d, &plan(f, Some(&def), &bad).unwrap());
+            assert_eq!(out.state, FinalState::Unchanged);
+            assert!(!out.errors.is_empty());
+            changed(&rt, d, &drop_plan(f, &def.object));
+
+            // Materialized views: a query change drops and creates in one transaction.
+            let mut m = template(f, ObjectKind::MaterializedView, "pgo");
+            m.object.name = "mv".into();
+            changed(&rt, d, &plan(f, None, &m).unwrap());
+            exec(&rt, d, "GRANT SELECT ON pgo.mv TO PUBLIC");
+            let def = load(&rt, d, "mv", ObjectKind::MaterializedView);
+            assert_eq!(def.grants.len(), 1);
+            let mut draft = def.draft();
+            if let Properties::MaterializedView(p) = &mut draft.props {
+                p.query = "SELECT 2 AS two".into();
+            }
+            let p = plan(f, Some(&def), &draft).unwrap();
+            assert!(p.atomic);
+            changed(&rt, d, &p);
+            // PUBLIC's grant came back: `=r/owner` in the ACL.
+            assert_eq!(
+                one(
+                    &rt,
+                    d,
+                    "SELECT relacl::text LIKE '%\"=r/%' OR relacl::text LIKE '%,=r/%' \
+                             OR relacl::text LIKE '{=r/%' FROM pg_class WHERE oid = 'pgo.mv'::regclass"
+                ),
+                Value::Bool(true)
+            );
+
+            // Functions: replace in place, a new signature drops and creates.
+            let mut fun = template(f, ObjectKind::Function, "pgo");
+            fun.props = Properties::Source(deadlock_core::objects::SourceProps {
+                spec: "FUNCTION pgo.add(a integer, b integer DEFAULT 1)\nRETURNS integer\n\
+                       LANGUAGE sql\nAS $$ SELECT a + b $$"
+                    .into(),
+                body: String::new(),
+            });
+            let p = plan(f, None, &fun).unwrap();
+            assert_eq!(p.object.name, "add(integer, integer)");
+            changed(&rt, d, &p);
+            let def = load(&rt, d, "add(integer, integer)", ObjectKind::Function);
+            assert_eq!(def.object.name, "add(integer, integer)");
+            let Properties::Source(src) = &def.props else {
+                panic!()
+            };
+            assert!(src.spec.starts_with("FUNCTION pgo.add("), "{}", src.spec);
+            let mut draft = def.draft();
+            if let Properties::Source(s) = &mut draft.props {
+                s.spec = s.spec.replace("a + b", "a + b + 0");
+            }
+            let p = plan(f, Some(&def), &draft).unwrap();
+            assert_eq!(p.verb(), "CREATE OR REPLACE");
+            changed(&rt, d, &p);
+            let def = load(&rt, d, "add(integer, integer)", ObjectKind::Function);
+            let mut draft = def.draft();
+            if let Properties::Source(s) = &mut draft.props {
+                s.spec =
+                    "FUNCTION pgo.add(a bigint)\nRETURNS bigint\nLANGUAGE sql\nAS $$ SELECT a $$"
+                        .into();
+            }
+            let p = plan(f, Some(&def), &draft).unwrap();
+            assert_eq!(p.verb(), "DROP + CREATE");
+            changed(&rt, d, &p);
+            assert_eq!(one(&rt, d, "SELECT pgo.add(5::bigint)"), Value::Int(5));
+            assert!(run(&rt, d, "SELECT pgo.add(1, 2)").is_err());
+            // A body with an error fails and leaves the function as it was.
+            let def = load(&rt, d, "add(bigint)", ObjectKind::Function);
+            let mut draft = def.draft();
+            if let Properties::Source(s) = &mut draft.props {
+                s.spec = s.spec.replace("SELECT a", "SELEC a");
+            }
+            let out = apply(&rt, d, &plan(f, Some(&def), &draft).unwrap());
+            assert_eq!(out.state, FinalState::Unchanged);
+            assert_eq!(out.errors[0].code, "42601");
+            assert!(out.steps.iter().all(|s| s.status != StepStatus::Done));
+            changed(&rt, d, &rename_plan(&def, "plus").unwrap());
+            assert_eq!(one(&rt, d, "SELECT pgo.plus(5::bigint)"), Value::Int(5));
+            let def = load(&rt, d, "plus", ObjectKind::Function);
+            changed(&rt, d, &drop_plan(f, &def.object));
+
+            // Procedures.
+            let p = template(f, ObjectKind::Procedure, "pgo");
+            let Properties::Source(src) = &p.props else {
+                panic!()
+            };
+            let mut proc_ = p.clone();
+            proc_.props = Properties::Source(deadlock_core::objects::SourceProps {
+                spec: src.spec.replace("new_procedure", "pgo.tidy"),
+                body: String::new(),
+            });
+            changed(&rt, d, &plan(f, None, &proc_).unwrap());
+            exec(&rt, d, "CALL pgo.tidy()");
+
+            // Triggers, on a table, from the form.
+            let mut tr = template(f, ObjectKind::Trigger, "pgo");
+            tr.object.name = "Stamp".into();
+            if let Properties::Trigger(t) = &mut tr.props {
+                t.table = "orders".into();
+                t.timing = Timing::Before;
+                t.events = vec![TriggerEvent::Insert, TriggerEvent::Update];
+                t.update_columns = vec!["total".into()];
+                t.body = "pgo.stamp".into();
+                t.when = "NEW.id > 0".into();
+            }
+            let p = plan(f, None, &tr).unwrap();
+            assert_eq!(p.object.name, "stamp on orders");
+            changed(&rt, d, &p);
+            exec(&rt, d, "INSERT INTO pgo.orders VALUES (1, NULL)");
+            assert_eq!(one(&rt, d, "SELECT total FROM pgo.orders"), Value::Int(0));
+            let def = load(&rt, d, "stamp on orders", ObjectKind::Trigger);
+            let Properties::Trigger(t) = &def.props else {
+                panic!("{:?}", def.props)
+            };
+            assert_eq!(t.events, [TriggerEvent::Insert, TriggerEvent::Update]);
+            assert_eq!(t.update_columns, ["total"]);
+            assert_eq!(t.when, "new.id > 0");
+            assert_eq!(t.body, "pgo.stamp()");
+            assert!(t.for_each_row && t.enabled);
+            let mut off = def.draft();
+            if let Properties::Trigger(t) = &mut off.props {
+                t.enabled = false;
+            }
+            let p = plan(f, Some(&def), &off).unwrap();
+            assert_eq!(p.verb(), "ALTER");
+            changed(&rt, d, &p);
+            let def = load(&rt, d, "stamp on orders", ObjectKind::Trigger);
+            let mut changed_when = def.draft();
+            if let Properties::Trigger(t) = &mut changed_when.props {
+                t.when = String::new();
+            }
+            changed(&rt, d, &plan(f, Some(&def), &changed_when).unwrap());
+            let def = load(&rt, d, "stamp on orders", ObjectKind::Trigger);
+            let Properties::Trigger(t) = &def.props else {
+                panic!()
+            };
+            assert!(!t.enabled && t.when.is_empty());
+            changed(&rt, d, &rename_plan(&def, "stamp2").unwrap());
+            let def = load(&rt, d, "stamp2 on orders", ObjectKind::Trigger);
+            changed(&rt, d, &drop_plan(f, &def.object));
+
+            // Sequences.
+            let mut sq = template(f, ObjectKind::Sequence, "pgo");
+            sq.object.name = "seq".into();
+            changed(&rt, d, &plan(f, None, &sq).unwrap());
+            let def = load(&rt, d, "seq", ObjectKind::Sequence);
+            let mut draft = def.draft();
+            if let Properties::Sequence(s) = &mut draft.props {
+                s.increment = "5".into();
+                s.cycle = true;
+                s.restart_with = "100".into();
+                s.cache = "0".into();
+            }
+            changed(&rt, d, &plan(f, Some(&def), &draft).unwrap());
+            assert_eq!(one(&rt, d, "SELECT nextval('pgo.seq')"), Value::Int(100));
+            changed(
+                &rt,
+                d,
+                &rename_plan(&load(&rt, d, "seq", ObjectKind::Sequence), "seq2").unwrap(),
+            );
+
+            // Types: an enum grows with ADD VALUE, a composite type is replaced.
+            let mut ty = template(f, ObjectKind::Type, "pgo");
+            ty.props = Properties::Source(deadlock_core::objects::SourceProps {
+                spec: "TYPE pgo.mood AS ENUM ('ok', 'sad')".into(),
+                body: String::new(),
+            });
+            changed(&rt, d, &plan(f, None, &ty).unwrap());
+            let def = load(&rt, d, "mood", ObjectKind::Type);
+            let mut draft = def.draft();
+            if let Properties::Source(s) = &mut draft.props {
+                s.spec = s.spec.replace("'sad'", "'sad', 'it''s'");
+            }
+            let p = plan(f, Some(&def), &draft).unwrap();
+            assert_eq!(p.verb(), "ALTER");
+            changed(&rt, d, &p);
+            assert_eq!(
+                one(&rt, d, "SELECT 'it''s'::pgo.mood::text"),
+                Value::Text("it's".into())
+            );
+
+            // Domains: read from the catalog, changed in place while a column uses one.
+            let mut dom = template(f, ObjectKind::Type, "pgo");
+            dom.props = Properties::Source(deadlock_core::objects::SourceProps {
+                spec: "DOMAIN pgo.price AS numeric(8,2) DEFAULT 0 \
+                       CONSTRAINT positive CHECK (VALUE >= 0)"
+                    .into(),
+                body: String::new(),
+            });
+            changed(&rt, d, &plan(f, None, &dom).unwrap());
+            exec(&rt, d, "CREATE TABLE pgo.priced (p pgo.price)");
+            exec(&rt, d, "INSERT INTO pgo.priced VALUES (5)");
+            let def = load(&rt, d, "price", ObjectKind::Type);
+            assert_eq!(
+                def.source,
+                "CREATE DOMAIN \"pgo\".\"price\" AS numeric(8,2)\n  DEFAULT 0\n  \
+                 CONSTRAINT positive CHECK ((VALUE >= (0)::numeric));"
+            );
+            let mut draft = def.draft();
+            if let Properties::Source(s) = &mut draft.props {
+                s.spec = s
+                    .spec
+                    .replace("DEFAULT 0", "DEFAULT 1\n  NOT NULL")
+                    .replace("(0)::numeric", "(1)::numeric")
+                    + "\n  CONSTRAINT small CHECK (VALUE < 100)";
+            }
+            let p = plan(f, Some(&def), &draft).unwrap();
+            assert_eq!(p.verb(), "ALTER");
+            changed(&rt, d, &p);
+            let def = load(&rt, d, "price", ObjectKind::Type);
+            assert!(
+                def.source.contains("DEFAULT 1\n  NOT NULL"),
+                "{}",
+                def.source
+            );
+            assert!(
+                def.source.contains("CHECK ((VALUE >= (1)::numeric))"),
+                "{}",
+                def.source
+            );
+            assert!(def.source.contains("CONSTRAINT small"), "{}", def.source);
+            let e = run(&rt, d, "INSERT INTO pgo.priced VALUES (500)").unwrap_err();
+            assert!(e.contains("small"), "{e}");
+            // The column kept its domain and its row.
+            assert_eq!(
+                one(&rt, d, "SELECT count(*) FROM pgo.priced"),
+                Value::Int(1)
+            );
+            // A check the rows break fails, and the whole plan rolls back.
+            let mut draft = def.draft();
+            if let Properties::Source(s) = &mut draft.props {
+                s.spec = s.spec.replace("NOT NULL", "NOT NULL CHECK (VALUE > 10)");
+            }
+            let out = apply(&rt, d, &plan(f, Some(&def), &draft).unwrap());
+            assert_eq!(out.state, FinalState::Unchanged, "{out:?}");
+            assert_eq!(load(&rt, d, "price", ObjectKind::Type).source, def.source);
+            exec(&rt, d, "DROP TABLE pgo.priced");
+
+            // The tree and search everywhere find them, and definitions open.
+            let groups = rt
+                .block_on(d.children(&ObjectPath(vec!["pgo".into()])))
+                .unwrap();
+            let names = |g: &str| -> Vec<String> {
+                groups
+                    .iter()
+                    .find(|x| x.name == g)
+                    .unwrap()
+                    .children
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|n| n.name.clone())
+                    .collect()
+            };
+            assert_eq!(names("Procedures"), ["tidy()"]);
+            assert_eq!(names("Types"), ["mood", "price"]);
+            let types = groups.iter().find(|x| x.name == "Types").unwrap();
+            assert_eq!(types.children.as_ref().unwrap()[1].detail, "domain");
+            let hits = rt
+                .block_on(d.search_everywhere("price", &[], &AtomicBool::new(false)))
+                .unwrap();
+            assert!(hits.iter().any(|h| h.name == "price" && h.kind == "type"));
+            let stop = AtomicBool::new(false);
+            let hits = rt
+                .block_on(d.search_everywhere("stamp", &[], &stop))
+                .unwrap();
+            assert!(
+                hits.iter()
+                    .any(|h| h.name == "stamp()" && h.kind == "function")
+            );
+            let code = rt
+                .block_on(d.search_everywhere("coalesce", &[], &stop))
+                .unwrap();
+            let hit = code.iter().find(|h| h.name == "stamp()").unwrap();
+            let def = rt
+                .block_on(d.definition("pgo", "stamp()", "function"))
+                .unwrap();
+            let line = hit.line.as_ref().unwrap();
+            assert_eq!(
+                def.lines()
+                    .nth(line.number - 1)
+                    .unwrap()
+                    .trim_end_matches(';'),
+                line.text.trim_end()
+            );
+            let hidden = rt
+                .block_on(d.search_everywhere("stamp", &["pgo".to_owned()], &stop))
+                .unwrap();
+            assert!(hidden.is_empty());
+            let cols = rt
+                .block_on(d.search_everywhere("total", &[], &stop))
+                .unwrap();
+            assert!(
+                cols.iter()
+                    .any(|h| h.column.as_ref().is_some_and(|c| c.0 == "total"))
+            );
+            let table = rt.block_on(d.definition("pgo", "orders", "table")).unwrap();
+            assert!(table.starts_with("CREATE TABLE"));
+            exec(&rt, d, "DROP SCHEMA pgo CASCADE");
+        }
+    }
+
+    mod dba {
+        use deadlock_core::config::{ConfigChange, Mode, NewValue};
+        use deadlock_core::sessions::State;
+
+        use super::*;
+
+        #[test]
+        #[ignore = "needs docker compose"]
+        fn postgres_sessions_waits_cancel_and_end() {
+            let rt = Runtime::new().unwrap();
+            let screen = connect_pg(&rt, &cfg());
+            let a = connect_pg(&rt, &cfg());
+            let b = connect_pg(&rt, &cfg());
+            exec(&rt, &*a, "DROP TABLE IF EXISTS pgl");
+            exec(&rt, &*a, "CREATE TABLE pgl (id int PRIMARY KEY, v int)");
+            exec(&rt, &*a, "INSERT INTO pgl VALUES (1, 0)");
+            rt.block_on(a.set_auto_commit(false)).unwrap();
+            exec(&rt, &*a, "UPDATE pgl SET v = 1 WHERE id = 1");
+            let b2 = Arc::clone(&b);
+            let waiting = rt.spawn(async move {
+                let s = b2.execute("UPDATE pgl SET v = 2 WHERE id = 1").await?;
+                s.collect().await
+            });
+            let (aid, bid) = (a.session_id().unwrap(), b.session_id().unwrap());
+            let mut snap = None;
+            for _ in 0..50 {
+                let s = rt.block_on(screen.sessions()).unwrap();
+                if s.session(bid).is_some_and(|x| x.state == State::Waiting) {
+                    snap = Some(s);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let snap = snap.expect("b waits");
+            assert_eq!(snap.blockers(bid), [aid]);
+            let wants = &snap.wait_of(bid).unwrap().wants;
+            assert_eq!(wants.table, "pgl", "{wants:?}");
+            assert_eq!(snap.session(aid).unwrap().state, State::IdleInTransaction);
+            assert!(
+                snap.session(aid)
+                    .unwrap()
+                    .holds
+                    .iter()
+                    .any(|l| l.table == "pgl")
+            );
+            assert!(snap.session(screen.session_id().unwrap()).unwrap().own);
+            assert!(snap.session(aid).unwrap().deadlock);
+            assert!(rt.block_on(screen.waiting_sessions()).unwrap() >= 1);
+            assert_eq!(snap.chains().len(), 1);
+            rt.block_on(screen.cancel_statement(bid)).unwrap();
+            let e = rt.block_on(waiting).unwrap().unwrap_err().to_string();
+            assert!(e.contains("57014"), "{e}");
+            rt.block_on(screen.end_session(aid)).unwrap();
+            assert!(
+                rt.block_on(screen.end_session(screen.session_id().unwrap()))
+                    .is_err()
+            );
+            assert!(rt.block_on(screen.last_deadlock()).is_err());
+            exec(&rt, &*b, "DROP TABLE pgl");
+        }
+
+        #[test]
+        #[ignore = "needs docker compose"]
+        fn postgres_config_reads_and_changes() {
+            let rt = Runtime::new().unwrap();
+            let d = connect_pg(&rt, &cfg());
+            let cfg_ = rt.block_on(d.config()).unwrap();
+            assert!(cfg_.postgres && cfg_.read_only.is_none());
+            let shared = cfg_.param("shared_buffers").unwrap();
+            assert_eq!(shared.unit, Some(deadlock_core::config::Unit::Bytes));
+            assert_eq!(shared.applies, deadlock_core::config::Applies::Restart);
+            let work = cfg_.param("work_mem").unwrap();
+            let set = |name: &str, v: &str| ConfigChange {
+                name: name.into(),
+                value: NewValue::Set(v.into()),
+                mode: Mode::Persist,
+            };
+            let done = rt
+                .block_on(
+                    d.apply_config(&cfg_, &[set("work_mem", "8388608"), set("work_mem", "x")]),
+                )
+                .unwrap();
+            assert_eq!(done.done, 1, "{done:?}");
+            assert!(done.error.is_some());
+            // A new session reads the reloaded value.
+            let fresh = connect_pg(&rt, &cfg());
+            assert_eq!(
+                one(&rt, &*fresh, "SHOW work_mem"),
+                Value::Text("8MB".into())
+            );
+            let reset = ConfigChange {
+                value: NewValue::Default,
+                ..set("work_mem", "")
+            };
+            let done = rt.block_on(d.apply_config(&cfg_, &[reset])).unwrap();
+            assert!(done.error.is_none(), "{done:?}");
+            let again = rt.block_on(d.config()).unwrap();
+            assert_eq!(again.param("work_mem").unwrap().value, work.value);
+            // A plain role sees the settings, read-only, and its own sessions' details.
+            exec(&rt, &*d, "DROP ROLE IF EXISTS pg_plain_user");
+            exec(&rt, &*d, "DROP ROLE IF EXISTS pgplain");
+            exec(&rt, &*d, "CREATE ROLE pgplain LOGIN PASSWORD 'deadlock'");
+            let plain = connect_pg(
+                &rt,
+                &ConnectionConfig {
+                    user: "pgplain".into(),
+                    ..cfg()
+                },
+            );
+            let ro = rt.block_on(plain.config()).unwrap();
+            assert!(ro.read_only.is_some());
+            let snap = rt.block_on(plain.sessions()).unwrap();
+            assert!(!snap.notes.is_empty());
+            // ALTER SYSTEM granted on one setting: that one opens, the rest stay shown.
+            exec(
+                &rt,
+                &*d,
+                "GRANT ALTER SYSTEM ON PARAMETER work_mem TO pgplain",
+            );
+            let some = rt.block_on(plain.config()).unwrap();
+            assert!(some.read_only.is_none());
+            assert!(some.locked(some.param("work_mem").unwrap()).is_none());
+            let e = some.locked(some.param("shared_buffers").unwrap()).unwrap();
+            assert!(e.contains("ALTER SYSTEM granted"), "{e}");
+            let done = rt
+                .block_on(plain.apply_config(&some, &[set("work_mem", "8388608")]))
+                .unwrap();
+            assert_eq!(done.done, 1, "{done:?}");
+            // Saved; reloading takes pg_reload_conf(), which the role was not granted.
+            assert!(
+                done.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("pg_reload_conf")),
+                "{done:?}"
+            );
+            let done = rt
+                .block_on(plain.apply_config(
+                    &some,
+                    &[ConfigChange {
+                        value: NewValue::Default,
+                        ..set("work_mem", "")
+                    }],
+                ))
+                .unwrap();
+            assert_eq!(done.done, 1, "{done:?}");
+            exec(
+                &rt,
+                &*d,
+                "REVOKE ALTER SYSTEM ON PARAMETER work_mem FROM pgplain",
+            );
+            drop(plain);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            exec(&rt, &*d, "DROP ROLE pgplain");
+        }
+    }
 }

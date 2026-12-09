@@ -1,0 +1,14 @@
+{
+  "id": 90,
+  "result": {
+    "id": "",
+    "name": "",
+    "engine": "mysql",
+    "host": "localhost",
+    "port": 3306,
+    "environment": "development",
+    "encryption": "prefer",
+    "read_only": false,
+    "keychain": true
+  }
+}

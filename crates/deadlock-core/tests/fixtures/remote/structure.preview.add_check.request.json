@@ -1,0 +1,14 @@
+{
+  "id": 77,
+  "method": "structure.preview",
+  "params": {
+    "session": 2,
+    "schema": "deadlock",
+    "table": "orders",
+    "action": {
+      "kind": "add_check",
+      "name": "orders_total",
+      "condition": "total >= 0"
+    }
+  }
+}

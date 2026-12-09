@@ -244,11 +244,7 @@ impl Project {
 
         let config_path = dir.join(CONFIG);
         let config = if config_path.exists() {
-            let text = fs::read_to_string(&config_path).map_err(io_err(&config_path))?;
-            toml::from_str(&text).map_err(|source| Error::Toml {
-                path: config_path,
-                source,
-            })?
+            read_config(&config_path)?
         } else {
             write_atomic(&config_path, b"connections = []\n")?;
             ProjectConfig::default()
@@ -276,6 +272,15 @@ impl Project {
         display_name(self.config.name.as_deref(), &self.root)
     }
 
+    /// `project.toml` of the open project at `root` as it is on disk now, creating
+    /// nothing: what another writer (the phone server) saved.
+    ///
+    /// # Errors
+    /// Fails when the file cannot be read or does not parse.
+    pub fn load_config(root: &Path) -> Result<ProjectConfig> {
+        read_config(&root.join(DIR).join(CONFIG))
+    }
+
     /// Writes `config` to `.deadlock/project.toml`.
     ///
     /// # Errors
@@ -300,6 +305,14 @@ impl Project {
     fn state_path(&self) -> PathBuf {
         self.root.join(DIR).join(STATE)
     }
+}
+
+fn read_config(path: &Path) -> Result<ProjectConfig> {
+    let text = fs::read_to_string(path).map_err(io_err(path))?;
+    toml::from_str(&text).map_err(|source| Error::Toml {
+        path: path.to_owned(),
+        source,
+    })
 }
 
 /// `<project>/.deadlock/consoles/<connection id>.sql`.

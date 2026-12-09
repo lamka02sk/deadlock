@@ -119,6 +119,8 @@ impl QueryTab {
         } else {
             let dialect = if self.engine() == Some(Engine::Oracle) {
                 Dialect::Oracle
+            } else if self.engine() == Some(Engine::Postgres) {
+                Dialect::Postgres
             } else {
                 // The server's default; NO_BACKSLASH_ESCAPES sessions are rare.
                 Dialect::Mysql {
@@ -184,8 +186,11 @@ impl QueryTab {
                 if self.table.is_none() {
                     self.close_grids(cx);
                 }
-                let kill =
-                    draining && matches!(self.engine(), Some(Engine::Mysql | Engine::Mariadb));
+                let kill = draining
+                    && matches!(
+                        self.engine(),
+                        Some(Engine::Mysql | Engine::Mariadb | Engine::Postgres)
+                    );
                 let (tx, stop) = oneshot::channel();
                 let progress = Arc::clone(&rows);
                 let key = self.key_source(cx);

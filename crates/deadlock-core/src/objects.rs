@@ -23,22 +23,27 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::driver::{BoxFuture, DriverError, ObjectPath};
 
 mod ddl;
 pub(crate) mod parse;
 
+pub(crate) use ddl::routine_parts;
 pub use ddl::{
     drop_plan, normalize_name, plan, quote_name, recompile_plan, rename_plan, revert_plan, template,
 };
 
 /// The SQL dialect objects are managed in. MySQL and MariaDB share a driver but not
 /// every statement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Flavor {
     Mysql,
     Mariadb,
     Oracle,
+    Postgres,
 }
 
 impl Flavor {
@@ -47,21 +52,23 @@ impl Flavor {
         matches!(self, Self::Mysql | Self::Mariadb)
     }
 
-    /// `MySQL`, `MariaDB`, `Oracle`: for messages.
+    /// `MySQL`, `MariaDB`, `Oracle`, `PostgreSQL`: for messages.
     pub fn label(self) -> &'static str {
         match self {
             Self::Mysql => "MySQL",
             Self::Mariadb => "MariaDB",
             Self::Oracle => "Oracle",
+            Self::Postgres => "PostgreSQL",
         }
     }
 }
 
 /// A kind of object the editor manages. Tables and indexes stay in Structure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ObjectKind {
     View,
-    /// Oracle.
+    /// Oracle and PostgreSQL.
     MaterializedView,
     Procedure,
     Function,
@@ -75,6 +82,7 @@ pub enum ObjectKind {
     /// Oracle.
     Synonym,
     /// Oracle object and collection types: spec and body, edited as source.
+    /// PostgreSQL enum and composite types, edited as source.
     Type,
 }
 
@@ -119,6 +127,15 @@ impl ObjectKind {
                 Self::Package,
                 Self::Trigger,
                 Self::Synonym,
+                Self::Type,
+            ],
+            Flavor::Postgres => &[
+                Self::View,
+                Self::MaterializedView,
+                Self::Sequence,
+                Self::Procedure,
+                Self::Function,
+                Self::Trigger,
                 Self::Type,
             ],
         }
@@ -204,13 +221,16 @@ impl ObjectKind {
                 "Oracle cannot rename this kind of object: change the name in its source, \
                  which creates it under the new name",
             ),
+            (Flavor::Postgres, _) => Ok(()),
         }
     }
 }
 
 /// One object: where it lives and what it is. On Oracle a public synonym's schema is
-/// `PUBLIC`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// `PUBLIC`. On PostgreSQL a function or procedure is named with its argument types,
+/// `add(integer, integer)`, and a trigger with its table, `audit on orders`: neither
+/// is unique by its name alone.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ObjectRef {
     pub schema: String,
     pub name: String,
@@ -249,7 +269,8 @@ impl ObjectRef {
 macro_rules! keywords {
     ($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $v:ident => $s:literal),+ $(,)? }) => {
         $(#[$m])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
         pub enum $name { $($(#[$vm])* $v),+ }
 
         impl $name {
@@ -349,7 +370,7 @@ keywords!(
 
 /// A view. MySQL uses algorithm, definer and security; Oracle uses `force` and
 /// `columns`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewProps {
     pub algorithm: ViewAlgorithm,
     /// MySQL `user@host`; empty: the server's default (the current user).
@@ -364,7 +385,7 @@ pub struct ViewProps {
 }
 
 /// An Oracle materialized view.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatViewProps {
     pub method: RefreshMethod,
     pub mode: RefreshMode,
@@ -379,7 +400,7 @@ pub struct MatViewProps {
 }
 
 /// A routine parameter.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Param {
     /// MySQL functions take `In` only, and write no mode.
     pub mode: ParamMode,
@@ -393,7 +414,7 @@ pub struct Param {
 }
 
 /// A procedure or a function ([`ObjectRef::kind`] says which).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutineProps {
     pub params: Vec<Param>,
     /// Functions: the return type.
@@ -418,7 +439,7 @@ pub struct RoutineProps {
 
 /// A DML trigger. Oracle compound, DDL and database-event triggers are
 /// [`Properties::Source`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerProps {
     pub table: String,
     /// Oracle: the table's schema when it is not the trigger's; empty otherwise.
@@ -442,7 +463,8 @@ pub struct TriggerProps {
 }
 
 /// When a MySQL event runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Schedule {
     /// Once, at a timestamp (`2026-11-25 02:00:00`), in the session time zone.
     At(String),
@@ -467,7 +489,7 @@ impl Default for Schedule {
 }
 
 /// A MySQL event.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventProps {
     pub schedule: Schedule,
     /// `ON COMPLETION PRESERVE`.
@@ -482,7 +504,7 @@ pub struct EventProps {
 
 /// A sequence. Numbers are integer text; empty means the default (`NO MINVALUE`,
 /// `NOCACHE`…).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SequenceProps {
     /// Fixed after create on Oracle (use `restart_with`).
     pub start: String,
@@ -501,7 +523,7 @@ pub struct SequenceProps {
 }
 
 /// An Oracle synonym. Public: [`ObjectRef::schema`] is `PUBLIC`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SynonymProps {
     pub public: bool,
     pub target_schema: String,
@@ -513,7 +535,7 @@ pub struct SynonymProps {
 /// Source-first objects: Oracle packages and types, Oracle compound, DDL and
 /// database-event triggers, and routines whose header the form cannot represent.
 /// Each part is the full source without `CREATE OR REPLACE` (`PACKAGE x AS …`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceProps {
     pub spec: String,
     /// Package or type body; empty for none.
@@ -521,7 +543,8 @@ pub struct SourceProps {
 }
 
 /// An object's typed properties: what the Properties form edits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Properties {
     View(ViewProps),
     MaterializedView(MatViewProps),
@@ -537,7 +560,7 @@ pub enum Properties {
 /// A privilege on the object held by someone else, read before a change that drops
 /// the object (MySQL routines, Oracle materialized views and renames) so the change
 /// can grant it again.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     /// MySQL user name or Oracle grantee.
     pub user: String,
@@ -549,7 +572,7 @@ pub struct Grant {
 }
 
 /// A loaded object.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectDefinition {
     pub object: ObjectRef,
     pub flavor: Flavor,
@@ -597,7 +620,7 @@ impl ObjectDefinition {
 }
 
 /// What the editor holds: the object's name (in `object`) and its properties.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectDraft {
     pub object: ObjectRef,
     pub props: Properties,
@@ -629,7 +652,8 @@ impl ObjectDraft {
 }
 
 /// What a step does; decides how [`crate::driver::Driver::apply_object`] treats a failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StepKind {
     /// Validates the new definition on a throwaway copy, then drops it
     /// ([`Step::cleanup`]). A failure leaves everything as it was.
@@ -655,7 +679,7 @@ pub enum StepKind {
 
 /// A group of statements with one description, as the preview and the confirmation
 /// list them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     pub kind: StepKind,
     pub description: String,
@@ -686,7 +710,7 @@ impl Step {
 }
 
 /// Everything one Apply (or Drop, Rename, Recompile) runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangePlan {
     pub flavor: Flavor,
     /// The object after the change (for a drop: the object dropped).
@@ -759,6 +783,9 @@ impl ChangePlan {
         }
         let swap = self.steps.iter().any(|s| s.kind == StepKind::Swap);
         Some(match (self.flavor, swap) {
+            (Flavor::Postgres, _) => "Not atomic: a statement in it cannot run inside a \
+                 transaction, so the statements before a failing one stay applied."
+                .into(),
             (Flavor::Oracle, true) => "Not atomic: Oracle commits DDL immediately. The object is \
                  dropped and created again, so it is missing in between; the original is \
                  restored automatically if the new definition fails."
@@ -860,7 +887,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 /// An error from the server, with its place when it has one.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectError {
     /// `1064 (42000)` on MySQL; `PLS-00201`, `ORA-00942` on Oracle; empty when unknown.
     pub code: String,
@@ -887,6 +914,29 @@ impl ObjectError {
                 line: parse::mysql_error_line(&s.message),
                 ..Self::default()
             },
+            DriverError::Postgres(p) if p.as_db_error().is_some() => {
+                let db = p.as_db_error().expect("checked");
+                let line = match db.position() {
+                    Some(tokio_postgres::error::ErrorPosition::Original(at)) => {
+                        let at = usize::try_from(*at).unwrap_or(0).saturating_sub(1);
+                        let before: String = statement.chars().take(at).collect();
+                        u32::try_from(before.matches('\n').count() + 1).ok()
+                    }
+                    _ => None,
+                };
+                let mut message = db.message().to_owned();
+                for (label, part) in [("DETAIL", db.detail()), ("HINT", db.hint())] {
+                    if let Some(p) = part {
+                        message.push_str(&format!("\n{label}: {p}"));
+                    }
+                }
+                Self {
+                    code: db.code().code().to_owned(),
+                    message,
+                    line,
+                    ..Self::default()
+                }
+            }
             other => {
                 let text = other.to_string();
                 Self {
@@ -915,7 +965,8 @@ pub(crate) fn body_line(statement: &str, body: &str, line: u32) -> Option<u32> {
 }
 
 /// How a step went.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StepStatus {
     Done,
     Failed,
@@ -925,7 +976,7 @@ pub enum StepStatus {
     NotRun,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepResult {
     pub kind: StepKind,
     pub description: String,
@@ -935,7 +986,8 @@ pub struct StepResult {
 }
 
 /// Where the object ended up.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FinalState {
     /// Everything ran.
     Changed,
@@ -958,7 +1010,7 @@ pub enum FinalState {
 }
 
 /// What one apply did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyOutcome {
     pub steps: Vec<StepResult>,
     pub state: FinalState,

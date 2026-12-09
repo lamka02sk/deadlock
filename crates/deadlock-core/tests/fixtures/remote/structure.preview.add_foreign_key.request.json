@@ -1,0 +1,27 @@
+{
+  "id": 75,
+  "method": "structure.preview",
+  "params": {
+    "session": 2,
+    "schema": "deadlock",
+    "table": "orders",
+    "action": {
+      "kind": "add_foreign_key",
+      "key": {
+        "name": "orders_customer",
+        "columns": [
+          "customer_id"
+        ],
+        "ref_table": {
+          "database": "shop",
+          "table": "customers"
+        },
+        "ref_columns": [
+          "id"
+        ],
+        "on_delete": "cascade",
+        "on_update": "restrict"
+      }
+    }
+  }
+}

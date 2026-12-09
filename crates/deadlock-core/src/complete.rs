@@ -5,6 +5,8 @@
 
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 use crate::connection::Engine;
 use crate::driver::{NodeKind, ObjectNode};
 use crate::settings::KeywordCase;
@@ -69,20 +71,58 @@ const ORACLE_FUNCTIONS: &[&str] = &[
     "TRUNC", "UPPER",
 ];
 
+#[rustfmt::skip]
+const POSTGRES_KEYWORDS: &[&str] = &[
+    "ADD", "ALL", "ALTER", "AND", "ANY", "ARRAY", "AS", "ASC", "BEGIN", "BETWEEN", "BY",
+    "CALL", "CASCADE", "CASE", "CHECK", "COLLATE", "COLUMN", "COMMENT", "COMMIT",
+    "CONCURRENTLY", "CONFLICT", "CONSTRAINT", "COPY", "CREATE", "CROSS", "DEFAULT",
+    "DELETE", "DESC", "DISTINCT", "DO", "DROP", "ELSE", "END", "EXCEPT", "EXISTS",
+    "EXPLAIN", "EXTENSION", "FALSE", "FETCH", "FILTER", "FOR", "FOREIGN", "FROM", "FULL",
+    "FUNCTION", "GENERATED", "GRANT", "GROUP", "HAVING", "IDENTITY", "IF", "ILIKE", "IN",
+    "INDEX", "INNER", "INSERT", "INTERSECT", "INTERVAL", "INTO", "IS", "JOIN", "KEY",
+    "LANGUAGE", "LATERAL", "LEFT", "LIKE", "LIMIT", "MATERIALIZED", "NATURAL", "NOT",
+    "NOTHING", "NULL", "NULLS", "OFFSET", "ON", "OR", "ORDER", "OUTER", "OVER",
+    "PARTITION", "PRIMARY", "PROCEDURE", "RECURSIVE", "REFERENCES", "REFRESH", "RENAME",
+    "REPLACE", "RETURNING", "RETURNS", "REVOKE", "RIGHT", "ROLLBACK", "SCHEMA", "SELECT",
+    "SEQUENCE", "SET", "SHOW", "SIMILAR", "TABLE", "THEN", "TO", "TRANSACTION", "TRIGGER",
+    "TRUE", "TRUNCATE", "TYPE", "UNION", "UNIQUE", "UPDATE", "USING", "VACUUM", "VALUES",
+    "VIEW", "WHEN", "WHERE", "WINDOW", "WITH",
+];
+
+#[rustfmt::skip]
+const POSTGRES_FUNCTIONS: &[&str] = &[
+    "abs", "age", "array_agg", "array_length", "avg", "bool_and", "bool_or", "btrim",
+    "cardinality", "ceil", "coalesce", "concat", "concat_ws", "count", "current_date",
+    "current_schema", "current_timestamp", "current_user", "date_part", "date_trunc",
+    "dense_rank", "extract", "first_value", "floor", "format", "gen_random_uuid",
+    "generate_series", "greatest", "json_agg", "json_build_object", "jsonb_agg",
+    "jsonb_build_object", "jsonb_set", "lag", "last_value", "lead", "least", "left",
+    "length", "lower", "lpad", "ltrim", "max", "md5", "min", "mod", "now", "nullif",
+    "random", "rank", "regexp_matches", "regexp_replace", "replace", "right", "round",
+    "row_number", "rpad", "rtrim", "split_part", "string_agg", "strpos", "substring", "sum",
+    "to_char", "to_date", "to_jsonb", "to_number", "to_timestamp", "trim", "trunc",
+    "unnest", "upper",
+];
+
 pub fn keywords(engine: Engine) -> &'static [&'static str] {
-    if engine == Engine::Oracle {
-        ORACLE_KEYWORDS
-    } else {
-        MYSQL_KEYWORDS
+    match engine {
+        Engine::Oracle => ORACLE_KEYWORDS,
+        Engine::Postgres => POSTGRES_KEYWORDS,
+        _ => MYSQL_KEYWORDS,
     }
 }
 
 pub fn functions(engine: Engine) -> &'static [&'static str] {
-    if engine == Engine::Oracle {
-        ORACLE_FUNCTIONS
-    } else {
-        MYSQL_FUNCTIONS
+    match engine {
+        Engine::Oracle => ORACLE_FUNCTIONS,
+        Engine::Postgres => POSTGRES_FUNCTIONS,
+        _ => MYSQL_FUNCTIONS,
     }
+}
+
+/// Double-quoted names: Oracle and PostgreSQL. MySQL and MariaDB use backticks.
+fn ansi(engine: Engine) -> bool {
+    matches!(engine, Engine::Oracle | Engine::Postgres)
 }
 
 fn is_keyword(engine: Engine, word: &str) -> bool {
@@ -93,10 +133,19 @@ fn is_keyword(engine: Engine, word: &str) -> bool {
 
 /// `name` as SQL text: bare when the engine reads it back unchanged, else quoted
 /// (backticks on MySQL and MariaDB; double quotes on Oracle for anything but a plain
-/// upper-case identifier).
+/// upper-case identifier, on PostgreSQL for anything but a plain lower-case one).
 pub fn ident(engine: Engine, name: &str) -> String {
     let mut chars = name.chars();
     let first = chars.next();
+    if engine == Engine::Postgres {
+        let plain = first.is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_$".contains(c));
+        return if plain && !is_keyword(engine, name) {
+            name.to_owned()
+        } else {
+            format!("\"{}\"", name.replace('"', "\"\""))
+        };
+    }
     if engine == Engine::Oracle {
         let plain = first.is_some_and(|c| c.is_ascii_uppercase())
             && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || "_$#".contains(c));
@@ -120,8 +169,8 @@ pub fn ident(engine: Engine, name: &str) -> String {
 fn unquote(engine: Engine, token: &str) -> String {
     let q = token.as_bytes().first().copied();
     let quoted = match q {
-        Some(b'`') => engine != Engine::Oracle,
-        Some(b'"') => engine == Engine::Oracle,
+        Some(b'`') => !ansi(engine),
+        Some(b'"') => ansi(engine),
         _ => false,
     };
     if quoted && token.len() >= 2 {
@@ -143,8 +192,8 @@ fn is_word(token: &str) -> bool {
 fn is_name(engine: Engine, token: &str) -> bool {
     is_word(token)
         || match token.as_bytes()[0] {
-            b'`' => engine != Engine::Oracle,
-            b'"' => engine == Engine::Oracle,
+            b'`' => !ansi(engine),
+            b'"' => ansi(engine),
             _ => false,
         }
 }
@@ -170,10 +219,18 @@ fn in_literal(before: &str, engine: Engine) -> bool {
     let last_end = tokens.last().map_or(0, |t| t.end);
     if let Some(t) = tokens.last().filter(|t| t.end == before.len()) {
         let tok = &before.as_bytes()[t.clone()];
-        let mysql = engine != Engine::Oracle;
+        let mysql = matches!(engine, Engine::Mysql | Engine::Mariadb);
         match tok[0] {
+            // A PostgreSQL dollar-quoted string: closed by its tag again.
+            b'$' if engine == Engine::Postgres && tok.len() > 1 => {
+                let tag = tok[1..]
+                    .iter()
+                    .position(|&c| c == b'$')
+                    .map(|n| &tok[..n + 2]);
+                return tag.is_none_or(|tag| tok.len() < tag.len() * 2 || !tok.ends_with(tag));
+            }
             b'\'' | b'"' | b'`' => return !closed(tok, mysql && tok[0] != b'`'),
-            b'q' | b'Q' if tok.get(1) == Some(&b'\'') && !mysql => {
+            b'q' | b'Q' if tok.get(1) == Some(&b'\'') && engine == Engine::Oracle => {
                 let close = match tok.get(2) {
                     Some(b'[') => b']',
                     Some(b'(') => b')',
@@ -193,8 +250,8 @@ fn in_literal(before: &str, engine: Engine) -> bool {
     let mut i = 0;
     let b = gap.as_bytes();
     while i < b.len() {
-        let line =
-            b[i] == b'-' && b.get(i + 1) == Some(&b'-') || b[i] == b'#' && engine != Engine::Oracle;
+        let line = b[i] == b'-' && b.get(i + 1) == Some(&b'-')
+            || b[i] == b'#' && matches!(engine, Engine::Mysql | Engine::Mariadb);
         if line {
             match gap[i..].find('\n') {
                 Some(n) => i += n + 1,
@@ -474,7 +531,8 @@ pub fn upper_keywords(prefix: &str, case: KeywordCase) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ItemKind {
     Keyword,
     Function,
@@ -484,7 +542,7 @@ pub enum ItemKind {
     Column,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub label: String,
     pub insert: String,
@@ -614,9 +672,17 @@ impl Catalog<'_> {
                     .map(move |o| (g, o))
             })
         };
+        // PostgreSQL routines are listed with their argument types: `add(integer)`.
+        let routine = |o: &ObjectNode| {
+            o.kind == NodeKind::Routine
+                && o.name
+                    .split_once('(')
+                    .is_some_and(|(base, _)| base.eq_ignore_ascii_case(name))
+        };
         objects()
             .find(|(_, o)| o.name == name)
             .or_else(|| objects().find(|(_, o)| o.name.eq_ignore_ascii_case(name)))
+            .or_else(|| objects().find(|(_, o)| routine(o)))
             .map(|(g, o)| (s, g, o))
     }
 }
@@ -1271,5 +1337,41 @@ mod tests {
         assert_eq!(c.unwrap().missing, ["cold"]);
         // Keywords keep the typed case.
         assert_eq!(labels("SEL", &cat), ["SELECT"]);
+    }
+
+    #[test]
+    fn postgres_names_quote_and_link() {
+        const PG: Engine = Engine::Postgres;
+        assert_eq!(ident(PG, "orders"), "orders");
+        assert_eq!(ident(PG, "Orders"), "\"Orders\"");
+        assert_eq!(ident(PG, "select"), "\"select\"");
+        let schemas = vec![ObjectNode {
+            children: Some(vec![
+                ObjectNode {
+                    children: Some(vec![ObjectNode::new("orders", NodeKind::Table)]),
+                    ..ObjectNode::new("Tables", NodeKind::Group)
+                },
+                ObjectNode {
+                    children: Some(vec![ObjectNode::new("plus(integer)", NodeKind::Routine)]),
+                    ..ObjectNode::new("Functions", NodeKind::Group)
+                },
+            ]),
+            ..ObjectNode::new("public", NodeKind::Database)
+        }];
+        let catalog = Catalog {
+            schemas: &schemas,
+            hidden: &[],
+            current: Some("public"),
+        };
+        let text = "SELECT plus(1) FROM \"orders\" o WHERE $$ orders $$ = o.x";
+        let mut missing = Vec::new();
+        let at = |needle: &str| text.find(needle).unwrap() + 1;
+        let l = link_at(text, at("plus"), PG, &catalog, &mut missing).unwrap();
+        assert_eq!(l.name, "plus(integer)");
+        let l = link_at(text, at("\"orders"), PG, &catalog, &mut missing).unwrap();
+        assert_eq!(l.name, "orders");
+        assert!(link_at(text, at(" orders $$") + 1, PG, &catalog, &mut missing).is_none());
+        assert!(context("SELECT $$ open", PG).is_none());
+        assert!(context("SELECT $$ x $$ ", PG).is_some());
     }
 }

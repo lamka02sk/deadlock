@@ -1,0 +1,40 @@
+{
+  "id": 11,
+  "result": {
+    "hits": [
+      {
+        "group": "objects",
+        "schema": "shop",
+        "name": "orders",
+        "kind": "table"
+      },
+      {
+        "group": "columns",
+        "schema": "shop",
+        "name": "invoices",
+        "kind": "column",
+        "column": [
+          "order_id",
+          "int"
+        ]
+      },
+      {
+        "group": "code",
+        "schema": "shop",
+        "name": "close_order",
+        "kind": "procedure",
+        "line": {
+          "number": 2,
+          "text": "  UPDATE orders SET status = 'closed';",
+          "hits": [
+            {
+              "start": 9,
+              "end": 14
+            }
+          ]
+        }
+      }
+    ],
+    "capped": false
+  }
+}

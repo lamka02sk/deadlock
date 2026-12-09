@@ -3631,6 +3631,19 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             });
         }
 
+        // Deadlock patch: an editor that grows in a page is as many rows tall as its text.
+        if self.state.read(cx).page_scroll.is_some() {
+            let grew = self.state.update(cx, |state, _| {
+                let rows = state.mode.rows();
+                // Four rows at least, so an empty editor is still a place to click.
+                state.mode.set_rows(state.display_map.wrap_row_count().max(4));
+                state.mode.rows() != rows
+            });
+            if grew {
+                window.request_animation_frame();
+            }
+        }
+
         let line_height = window.line_height();
         let token_elements = self.measure_tokens(
             (bounds.size.width - line_number_width - RIGHT_MARGIN).max(px(1.)),
@@ -3648,6 +3661,45 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             self.resolve_vertical_scroll_f64(bounds.size, line_height, &blocks, window, cx);
         let state = self.state.read(cx);
 
+        // Deadlock patch: an editor that grows in a page reveals the caret by
+        // scrolling the page, and lays out only the rows the window shows.
+        let (clip_top, clip_height, revealed) = match state.page_scroll.as_ref() {
+            Some(page) => {
+                let selection = *state.active_selection();
+                let caret = (state.focus_handle.is_focused(window)
+                    && state.last_selected_range != Some(selection)
+                    && selection.len() != state.text.len())
+                .then(|| selection.cursor_offset());
+                if let Some(target) = state.page_reveal.or(caret) {
+                    let searching = state.search_session.open;
+                    let row = state.display_map.offset_to_display_row(
+                        target,
+                        state.cursor_line_end_affinity,
+                    );
+                    let top = bounds.top()
+                        + px(blocks.row_top(row, f64::from(f32::from(line_height))) as f32);
+                    let view = page.bounds();
+                    let mut offset = page.offset();
+                    // Clear of the search panel, which floats over the top rows.
+                    let above = line_height * if searching { 4. } else { 1. };
+                    if top - above < view.top() {
+                        offset.y += view.top() - (top - above);
+                    } else if top + line_height * 2. > view.bottom() {
+                        offset.y -= top + line_height * 2. - view.bottom();
+                    }
+                    if offset != page.offset() {
+                        page.set_offset(offset);
+                        window.request_animation_frame();
+                    }
+                }
+                let mask = window.content_mask().bounds;
+                let top = (mask.top() - bounds.top()).clamp(px(0.), bounds.size.height);
+                let bottom = (mask.bottom() - bounds.top()).clamp(top, bounds.size.height);
+                (top, bottom - top, state.page_reveal.is_some())
+            }
+            None => (px(0.), bounds.size.height, false),
+        };
+
         let (
             visible_range,
             visible_buffer_lines,
@@ -3657,10 +3709,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         ) = self.calculate_visible_range(
             &state,
             line_height,
-            bounds.size.height,
-            resolved_scroll_y_f64,
+            clip_height,
+            resolved_scroll_y_f64 - f64::from(f32::from(clip_top)),
             &blocks,
         );
+        let visible_top = visible_top + clip_top;
         let visible_start_offset = state.text.line_start_offset(visible_range.start);
         let visible_end_offset = state
             .text
@@ -3672,6 +3725,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             visible_start_offset..visible_end_offset,
             cx,
         );
+        if revealed {
+            self.state.update(cx, |state, _| state.page_reveal = None);
+        }
 
         let state = self.state.read(cx);
 

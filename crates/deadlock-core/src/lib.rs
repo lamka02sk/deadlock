@@ -4,11 +4,13 @@ pub mod cache;
 pub mod classify;
 pub mod complete;
 pub mod config;
+pub mod confirm;
 pub mod connection;
 pub mod diagram;
 pub mod driver;
 pub mod edit;
 pub mod export;
+pub mod format;
 mod heal;
 pub mod history;
 pub mod import;
@@ -18,11 +20,13 @@ mod mysql;
 pub mod objects;
 mod oracle;
 pub mod plan;
+mod postgres;
 pub mod project;
 pub mod recent;
 pub mod redis;
 pub mod redis_driver;
 mod redis_driver_admin;
+pub mod remote;
 pub mod schema;
 pub mod search;
 pub mod session_schema;
@@ -82,11 +86,22 @@ fn io_err(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
 }
 
 /// Writes through a temporary file and a rename, so a crash never leaves a half-written file.
+/// The temporary file is made new: a symlink left at its name is removed, never followed.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes).map_err(io_err(&tmp))?;
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_err(&tmp)(e)),
+        _ => {}
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes))
+        .map_err(io_err(&tmp))?;
     std::fs::rename(&tmp, path).map_err(io_err(path))
 }
 
@@ -105,4 +120,23 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
         path: path.to_owned(),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_at_the_temporary_name_is_replaced_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, "keep").unwrap();
+        let file = dir.path().join("a.sql");
+        std::os::unix::fs::symlink(&target, dir.path().join("a.sql.tmp")).unwrap();
+        write_atomic(&file, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert!(dir.path().join("a.sql.tmp").symlink_metadata().is_err());
+    }
 }

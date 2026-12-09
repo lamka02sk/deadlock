@@ -13,6 +13,8 @@ use gpui::{
     prelude::FluentBuilder, px, rems,
 };
 use gpui::{ClickEvent, Half, MouseDownEvent, OwnedMenuItem, Point, Subscription};
+// Deadlock patch: the enter motion.
+use gpui::{Animation, AnimationExt as _};
 use gpui_base::{LayoutDirection, LogicalStyledExt as _, TestSupportExt as _};
 
 use std::collections::HashSet;
@@ -1617,6 +1619,7 @@ impl Render for PopupMenu {
 
         let view = cx.entity();
         let items_count = self.menu_items.len();
+        let ring = crate::styled::popover_ring(cx);
 
         let max_height = self.max_height.unwrap_or_else(|| {
             let window_half_height = window.window_bounds().get_bounds().size.height * 0.5;
@@ -1700,8 +1703,25 @@ impl Render for PopupMenu {
             .when(self.scrollable, |this| {
                 this.vertical_scrollbar(&self.scroll_handle)
             })
+            // Deadlock patch: a menu fades in while it settles the last 4 px down, over
+            // 120 ms; its shadow ramps in by the cube of the fade, as in
+            // `popover::dropdown_popup`, so it never shows through the half-faded panel.
+            // GPUI's animation element snaps under reduced motion.
+            .with_animation(
+                "enter",
+                Animation::new(MENU_ENTER_DURATION).with_easing(crate::animation::ease_out_cubic),
+                move |menu, delta| {
+                    menu.top(px(MENU_ENTER_OFFSET * (1. - delta)))
+                        .opacity(delta)
+                        .shadow(crate::styled::popover_shadow(ring, delta * delta * delta))
+                },
+            )
     }
 }
+
+/// Deadlock patch: how long a menu takes to appear, and where it starts out.
+const MENU_ENTER_DURATION: std::time::Duration = std::time::Duration::from_millis(120);
+const MENU_ENTER_OFFSET: f32 = -4.;
 
 #[cfg(test)]
 mod tests {

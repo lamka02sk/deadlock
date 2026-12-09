@@ -1,0 +1,9 @@
+{
+  "id": 63,
+  "method": "complete",
+  "params": {
+    "session": 2,
+    "text": "select o.to from orders o",
+    "offset": 11
+  }
+}

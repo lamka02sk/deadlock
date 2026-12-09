@@ -312,7 +312,12 @@ pub(super) async fn load(
                     quote_ident(&o.schema),
                     quote_ident(&o.name)
                 ))
-                .await?;
+                .await
+                .map_err(|e| match &e {
+                    // 1146, no such table: the sequence is not there.
+                    mysql_async::Error::Server(s) if s.code == 1146 => missing(o),
+                    _ => e.into(),
+                })?;
             let (start, min, max, increment, cycle, cache, next) = row.ok_or_else(|| missing(o))?;
             def.props = Properties::Sequence(SequenceProps {
                 start,

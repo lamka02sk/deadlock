@@ -1,0 +1,30 @@
+{
+  "id": 67,
+  "result": {
+    "column_types": [
+      "int",
+      "varchar"
+    ],
+    "engines": [
+      "InnoDB",
+      "MyISAM"
+    ],
+    "collations": [
+      [
+        "utf8mb4_bin",
+        "utf8mb4"
+      ]
+    ],
+    "index_kinds": [
+      "index",
+      "unique",
+      "fulltext",
+      "spatial",
+      "primary key"
+    ],
+    "fk_actions": [
+      "restrict",
+      "cascade"
+    ]
+  }
+}

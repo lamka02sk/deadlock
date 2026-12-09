@@ -1,0 +1,13 @@
+{
+  "id": 74,
+  "method": "structure.preview",
+  "params": {
+    "session": 2,
+    "schema": "deadlock",
+    "table": "orders",
+    "action": {
+      "kind": "drop_index",
+      "name": "orders_status"
+    }
+  }
+}

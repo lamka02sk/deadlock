@@ -1,0 +1,30 @@
+{
+  "id": 70,
+  "method": "structure.preview",
+  "params": {
+    "session": 2,
+    "schema": "deadlock",
+    "table": "orders",
+    "action": {
+      "kind": "add_column",
+      "column": {
+        "name": "note",
+        "data_type": "varchar",
+        "length": "40",
+        "nullable": true,
+        "default": "none",
+        "auto_increment": false,
+        "comment": "free text",
+        "position": {
+          "after": "status"
+        },
+        "on_update": false,
+        "collation": "utf8mb4_bin",
+        "generated": null,
+        "invisible": false,
+        "srid": null,
+        "check": null
+      }
+    }
+  }
+}

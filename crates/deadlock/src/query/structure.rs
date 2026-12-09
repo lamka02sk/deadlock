@@ -311,9 +311,12 @@ fn takes_auto_increment(data_type: &str) -> bool {
 }
 
 /// The column types as the form's list holds them.
-fn types(mariadb: bool, oracle: bool) -> Vec<String> {
+fn types(mariadb: bool, oracle: bool, postgres: bool) -> Vec<String> {
     if oracle {
         return structure::ORACLE_TYPES.map(str::to_owned).to_vec();
+    }
+    if postgres {
+        return structure::POSTGRES_TYPES.map(str::to_owned).to_vec();
     }
     structure::column_types(mariadb)
         .into_iter()
@@ -322,9 +325,11 @@ fn types(mariadb: bool, oracle: bool) -> Vec<String> {
 }
 
 /// The referential actions the Add foreign key form offers.
-fn fk_actions(oracle: bool) -> &'static [&'static str] {
+fn fk_actions(oracle: bool, postgres: bool) -> &'static [&'static str] {
     if oracle {
         &structure::ORACLE_FK_ACTIONS
+    } else if postgres {
+        &structure::POSTGRES_FK_ACTIONS
     } else {
         &structure::FK_ACTIONS
     }
@@ -464,9 +469,11 @@ fn ref_columns(target: &TableStructure, dim: Hsla) -> Vec<RefColumn> {
 }
 
 /// The index kinds the form offers.
-fn index_kinds(oracle: bool) -> &'static [IndexKind] {
+fn index_kinds(oracle: bool, postgres: bool) -> &'static [IndexKind] {
     if oracle {
         &IndexKind::ORACLE
+    } else if postgres {
+        &IndexKind::POSTGRES
     } else {
         &IndexKind::ALL
     }
@@ -616,6 +623,12 @@ impl QueryTab {
             .is_some_and(|c| c.engine == deadlock_core::connection::Engine::Oracle)
     }
 
+    fn postgres(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|c| c.engine == deadlock_core::connection::Engine::Postgres)
+    }
+
     fn mariadb(&self) -> bool {
         match &self.session {
             Session::Ready(d) => d.server_version().starts_with("MariaDB"),
@@ -707,7 +720,11 @@ impl QueryTab {
             .iter()
             .position(|p| *p == before.position)
             .unwrap_or(0);
-        let mut types = types(draft.unwrap_or_else(|| self.mariadb()), self.oracle());
+        let mut types = types(
+            draft.unwrap_or_else(|| self.mariadb()),
+            self.oracle(),
+            self.postgres(),
+        );
         let ty = if editing.is_some() {
             Some(
                 types
@@ -804,7 +821,7 @@ impl QueryTab {
             return;
         };
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("name, or empty"));
-        let kinds: Vec<String> = index_kinds(self.oracle())
+        let kinds: Vec<String> = index_kinds(self.oracle(), self.postgres())
             .iter()
             .map(|k| k.label().to_owned())
             .collect();
@@ -910,7 +927,7 @@ impl QueryTab {
         });
         let on_delete = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(actions(fk_actions(oracle))),
+                SearchableVec::new(actions(fk_actions(oracle, self.postgres()))),
                 first,
                 window,
                 cx,
@@ -919,7 +936,7 @@ impl QueryTab {
         let on_update = (!oracle).then(|| {
             cx.new(|cx| {
                 SelectState::new(
-                    SearchableVec::new(actions(&structure::FK_ACTIONS)),
+                    SearchableVec::new(actions(fk_actions(false, self.postgres()))),
                     first,
                     window,
                     cx,
@@ -1147,7 +1164,8 @@ impl QueryTab {
         let t = self.table.as_ref()?;
         let f = self.fk_form()?;
         let row = |c: &Choice| c.read(cx).selected_index(cx).map(|ix| ix.row);
-        let actions = fk_actions(t.structure.data.as_ref()?.oracle);
+        let data = t.structure.data.as_ref()?;
+        let actions = fk_actions(data.oracle, data.postgres);
         let action = |c: &Choice, list: &[&str]| {
             row(c)
                 .and_then(|i| list.get(i))
@@ -1171,7 +1189,7 @@ impl QueryTab {
             on_update: f
                 .on_update
                 .as_ref()
-                .map(|c| action(c, &structure::FK_ACTIONS))
+                .map(|c| action(c, fk_actions(false, data.postgres)))
                 .unwrap_or_default(),
         })
     }
@@ -1240,7 +1258,7 @@ impl QueryTab {
         let items = self.collation_items(None, None, cx);
         let collation = collation_select(items, None, window, cx);
         let comment = input("", window, cx);
-        let engine = (!self.oracle()).then(|| {
+        let engine = (!self.oracle() && !self.postgres()).then(|| {
             let engines: Vec<String> = structure::table_engines(mariadb)
                 .into_iter()
                 .map(str::to_owned)
@@ -1317,7 +1335,7 @@ impl QueryTab {
             .as_ref()
             .and_then(|t| t.structure.draft.as_ref())
             .is_some_and(|d| d.backslash.is_none());
-        if !waiting || self.oracle() {
+        if !waiting || self.oracle() || self.postgres() {
             return;
         }
         let driver = Arc::clone(driver);
@@ -1441,7 +1459,8 @@ impl QueryTab {
     fn draft_sql(&self, cx: &App) -> Option<Result<Vec<String>, String>> {
         let t = self.table.as_ref()?;
         let d = t.structure.draft.as_ref()?;
-        let oracle = self.oracle();
+        // No ON UPDATE on Oracle and PostgreSQL.
+        let oracle = self.oracle() || self.postgres();
         let text = |i: &Entity<InputState>| i.read(cx).value().to_string();
         let mut columns = Vec::with_capacity(d.columns.len());
         let mut names = Vec::with_capacity(d.columns.len());
@@ -1471,7 +1490,8 @@ impl QueryTab {
             None => return Some(Err("wait for the server's sql_mode".into())),
         };
         let flags = TableStructure {
-            oracle,
+            oracle: self.oracle(),
+            postgres: self.postgres(),
             mariadb: d.mariadb,
             backslash_escapes,
             ..TableStructure::default()
@@ -1528,7 +1548,7 @@ impl QueryTab {
             return;
         };
         let (driver, id, window) = (Arc::clone(driver), conn.id.clone(), self.window);
-        if self.oracle() || self.collation_list(cx).is_some() {
+        if self.oracle() || self.postgres() || self.collation_list(cx).is_some() {
             return;
         }
         let Some(s) = self.structure_mut().filter(|s| !s.collations_loading) else {
@@ -1634,7 +1654,10 @@ impl QueryTab {
             .editing
             .as_ref()
             .map(|c| NewColumn::from_existing(c, data));
-        Some((column_of(f, before.as_ref(), data.oracle, cx), before))
+        Some((
+            column_of(f, before.as_ref(), data.oracle || data.postgres, cx),
+            before,
+        ))
     }
 
     /// The open form's statements.
@@ -1679,7 +1702,7 @@ impl QueryTab {
                 let i = NewIndex {
                     name: text(&f.name),
                     kind: choice(&f.kind)
-                        .and_then(|i| index_kinds(self.oracle()).get(i).copied())
+                        .and_then(|i| index_kinds(self.oracle(), self.postgres()).get(i).copied())
                         .unwrap_or(IndexKind::Index),
                     parts,
                 };
@@ -2122,9 +2145,10 @@ fn table_ask(
     open_tx: bool,
 ) -> crate::dialog::Ask {
     let name = &t.table;
-    let engine = match (s.oracle, s.mariadb) {
-        (true, _) => "Oracle",
-        (_, true) => "MariaDB",
+    let engine = match (s.oracle, s.mariadb, s.postgres) {
+        (true, ..) => "Oracle",
+        (_, true, _) => "MariaDB",
+        (.., true) => "PostgreSQL",
         _ => "MySQL",
     };
     let rows = s.facts.rows.map(super::table::grouped);
@@ -2169,7 +2193,7 @@ fn table_ask(
             // "about 2, and resets": the count is its own clause before "and".
             let comma = if s.oracle { "" } else { "," };
             let rows = rows.map_or(String::new(), |r| format!(", about {r}{comma}"));
-            let reset = if s.oracle {
+            let reset = if s.oracle || s.postgres {
                 ""
             } else {
                 " and resets auto_increment"
@@ -2179,17 +2203,25 @@ fn table_ask(
             } else {
                 format!("{engine} refuses it while they exist.")
             };
+            let text = if s.postgres {
+                format!("Deletes all rows{rows}. Identity and serial counters stay where they are.")
+            } else {
+                format!(
+                    "Deletes all rows{rows}{reset}. It commits at once and cannot be rolled back."
+                )
+            };
             (
                 crate::dialog::Ask::new(format!("Truncate table {name}?"), &["Truncate", "Cancel"])
                     .danger(true),
-                Some(format!(
-                    "Deletes all rows{rows}{reset}. It commits at once and cannot be rolled back."
-                )),
+                Some(text),
                 Some(refuses),
             )
         }
         TableAction::Drop => {
             let text = match (s.oracle, rows) {
+                _ if s.postgres => "Deletes the table, its indexes and every row. It cannot be \
+                    undone."
+                    .into(),
                 (true, _) => format!(
                     "It goes to the recycle bin: flashback table {}.{name} to before drop \
                      brings it back.",
@@ -2214,13 +2246,26 @@ fn table_ask(
                     format!("Cascade constraints: also drop these {n} keys")
                 });
             }
-            let refuses =
-                (!s.oracle).then(|| format!("{engine} refuses the drop while they exist."));
+            if s.postgres {
+                ask.check = Some(if n == 0 {
+                    "Cascade: also drop the views and other objects that use the table".into()
+                } else {
+                    "Cascade: also drop these keys and the views that use the table".into()
+                });
+            }
+            let refuses = (!s.oracle).then(|| {
+                if s.postgres {
+                    "PostgreSQL refuses the drop while they exist, unless Cascade.".to_owned()
+                } else {
+                    format!("{engine} refuses the drop while they exist.")
+                }
+            });
             (ask, Some(text), refuses)
         }
     };
     let mut lines: Vec<String> = text.into_iter().collect();
-    if open_tx {
+    // PostgreSQL's DDL runs inside the open transaction.
+    if open_tx && !s.postgres {
         lines.push(
             "It commits the open transaction first: its changes become permanent and can no \
              longer be rolled back."
@@ -2308,6 +2353,22 @@ fn header(widths: &[W], labels: &[&'static str], p: &Palette) -> Div {
 }
 
 /// `.sh`: a section title with an optional button on the right.
+/// The object editor's reference to view `table`: a materialized one when its
+/// definition says so.
+fn view_object(table: &TableRef, ddl: &str) -> deadlock_core::objects::ObjectRef {
+    use deadlock_core::objects::{ObjectKind, ObjectRef};
+    let materialized = ddl
+        .trim_start()
+        .to_ascii_uppercase()
+        .starts_with("CREATE MATERIALIZED VIEW");
+    let kind = if materialized {
+        ObjectKind::MaterializedView
+    } else {
+        ObjectKind::View
+    };
+    ObjectRef::new(&table.database, &table.table, kind)
+}
+
 fn section_head(title: &'static str, action: Option<Stateful<Div>>) -> Div {
     div()
         .flex()
@@ -2450,7 +2511,7 @@ pub(super) fn render(this: &mut QueryTab, segments: Div, cx: &mut Context<QueryT
         } else {
             facts.push("view".into());
         }
-        if d.oracle {
+        if d.oracle || d.postgres {
             facts.extend(d.facts.tablespace.iter().map(|t| format!("tablespace {t}")));
             facts.extend(d.facts.rows.map(|n| format!("about {n} rows")));
             if !d.facts.comment.is_empty() {
@@ -2458,6 +2519,23 @@ pub(super) fn render(this: &mut QueryTab, segments: Div, cx: &mut Context<QueryT
             }
         }
         toolbar = toolbar.children(facts.into_iter().map(|f| div().text_color(p.tx3).child(f)));
+        if d.view {
+            let object = view_object(&t.table, &d.ddl);
+            toolbar = toolbar.child(
+                button(
+                    "edit-view",
+                    ButtonKind::Outline,
+                    true,
+                    "Open the view in the object editor",
+                    cx,
+                )
+                .ml_auto()
+                .child("Edit view")
+                .clickable(
+                    cx.listener(move |_, _, _, cx| cx.emit(TabEvent::EditObject(object.clone()))),
+                ),
+            );
+        }
     }
     let line = |text: String, color| {
         div()
@@ -2500,7 +2578,9 @@ pub(super) fn render(this: &mut QueryTab, segments: Div, cx: &mut Context<QueryT
     let selected = s.selected;
     let busy = s.busy;
     let view = d.view;
-    let oracle = d.oracle;
+    // Neither reorders columns.
+    let oracle = d.oracle || d.postgres;
+    let engine_name = if d.postgres { "PostgreSQL" } else { "Oracle" };
     // Double-click and the row menu's changes: tables on writable connections only.
     let editable = !view && !read_only;
     let entity = cx.entity();
@@ -2558,7 +2638,11 @@ pub(super) fn render(this: &mut QueryTab, segments: Div, cx: &mut Context<QueryT
                     };
                     m = m.item(menu_item_disabled(
                         label,
-                        "Oracle cannot reorder columns",
+                        if engine_name == "PostgreSQL" {
+                            "PostgreSQL cannot reorder columns"
+                        } else {
+                            "Oracle cannot reorder columns"
+                        },
                         icon,
                     ));
                     continue;
@@ -2696,6 +2780,7 @@ pub(super) fn render(this: &mut QueryTab, segments: Div, cx: &mut Context<QueryT
         (Some(Form::Column(f)), Some(sql), Some(draft)) => {
             let look = Look {
                 oracle,
+                postgres: d.postgres,
                 mariadb: d.mariadb,
                 rows: risk.is_some(),
                 hints: &column_hints,
@@ -2747,7 +2832,7 @@ pub(super) fn render(this: &mut QueryTab, segments: Div, cx: &mut Context<QueryT
             });
         let index_form = match (&s.form, &form_sql) {
             (Some(Form::Index(f)), Some(sql)) => {
-                Some(index_form(f, sql, busy || read_only, &p, cx))
+                Some(index_form(f, sql, busy || read_only, oracle, &p, cx))
             }
             _ => None,
         };
@@ -2984,7 +3069,8 @@ pub(super) fn render(this: &mut QueryTab, segments: Div, cx: &mut Context<QueryT
 fn draft_view(this: &mut QueryTab, segments: Div, cx: &mut Context<QueryTab>) -> AnyElement {
     let p = *cx.global::<Palette>();
     let read_only = this.connection.as_ref().is_some_and(|c| c.read_only);
-    let oracle = this.oracle();
+    // Identity, and no collation or ON UPDATE columns, on Oracle and PostgreSQL.
+    let oracle = this.oracle() || this.postgres();
     let (Some(sql), Some(t)) = (this.draft_sql(cx), &this.table) else {
         return div().into_any_element();
     };
@@ -3514,7 +3600,9 @@ fn fields_row(children: Vec<AnyElement>) -> AnyElement {
 /// What the Column form shows besides its own state.
 #[derive(Clone, Copy)]
 struct Look<'a> {
+    /// Oracle or PostgreSQL: no collation, no ON UPDATE, columns stay in place.
     oracle: bool,
+    postgres: bool,
     mariadb: bool,
     /// The type or length changes on a table that may have rows.
     rows: bool,
@@ -3583,8 +3671,14 @@ fn column_form(
         }
         .into_any_element(),
     ];
-    second.push(if look.oracle && editing {
-        labeled("Position", fixed_field("stays in place".into(), p), 160., p).into_any_element()
+    // Oracle and PostgreSQL add columns at the end and never move them.
+    second.push(if look.oracle {
+        let place = if editing {
+            "stays in place"
+        } else {
+            "at the end"
+        };
+        labeled("Position", fixed_field(place.into(), p), 160., p).into_any_element()
     } else {
         labeled_dot(
             "Position",
@@ -3687,9 +3781,12 @@ fn column_form(
             Some("date" | "timestamp")
         )
     {
-        fields.push(hint(
-            "On update: Oracle has no such clause. Use a before update trigger to set the column.",
-        ));
+        fields.push(hint(if look.postgres {
+            "On update: PostgreSQL has no such clause. Use a before update trigger to set the \
+             column."
+        } else {
+            "On update: Oracle has no such clause. Use a before update trigger to set the column."
+        }));
     }
     fields.extend(
         look.hints
@@ -3709,10 +3806,12 @@ fn column_form(
     form_box(title, fields, sql, busy, p, cx)
 }
 
+/// `whole`: Oracle and PostgreSQL index whole columns, so the prefix field is left out.
 fn index_form(
     f: &IndexForm,
     sql: &Result<Vec<String>, String>,
     busy: bool,
+    whole: bool,
     p: &Palette,
     cx: &mut Context<QueryTab>,
 ) -> Div {
@@ -3745,7 +3844,9 @@ fn index_form(
                         cx.notify();
                     })),
             )
-            .child(div().w(px(90.)).child(text_field(&part.prefix, true)))
+            .when(!whole, |d| {
+                d.child(div().w(px(90.)).child(text_field(&part.prefix, true)))
+            })
             .child(
                 button_at("part-remove", i, cx)
                     .child("Remove")
@@ -4187,6 +4288,25 @@ mod tests {
         assert!(keys_name(&d, &t("customers")));
         assert!(keys_name(&d, &t("items")));
         assert!(!keys_name(&d, &t("audit_log")));
+    }
+
+    #[test]
+    fn edit_view_opens_views_and_materialized_views() {
+        use deadlock_core::objects::ObjectKind;
+        let t = TableRef {
+            database: "shop".into(),
+            table: "v".into(),
+        };
+        let kind = |ddl| view_object(&t, ddl).kind;
+        assert_eq!(
+            kind("CREATE ALGORITHM=UNDEFINED VIEW `v` AS select 1"),
+            ObjectKind::View
+        );
+        assert_eq!(
+            kind("\n  CREATE MATERIALIZED VIEW \"SHOP\".\"V\" AS SELECT 1 FROM dual"),
+            ObjectKind::MaterializedView
+        );
+        assert_eq!(view_object(&t, "").schema, "shop");
     }
 
     #[test]

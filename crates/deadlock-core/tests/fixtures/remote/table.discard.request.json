@@ -1,0 +1,7 @@
+{
+  "id": 25,
+  "method": "table.discard",
+  "params": {
+    "view": 5
+  }
+}

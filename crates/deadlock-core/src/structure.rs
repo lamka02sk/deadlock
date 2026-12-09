@@ -6,11 +6,16 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::connection::Engine;
 use crate::edit::{TableRef, quote_ident, quote_str};
 
+mod postgres;
+pub use postgres::{POSTGRES_FK_ACTIONS, POSTGRES_TYPES};
+
 /// One column as the Structure view lists it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StructureColumn {
     pub name: String,
     /// The full type as the server writes it: `varchar(20)`, `int unsigned`.
@@ -43,7 +48,7 @@ pub struct StructureColumn {
 }
 
 /// A generated column's expression, as SQL in parentheses.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Generated {
     pub expression: String,
     /// Stored (`true`) or virtual.
@@ -87,7 +92,8 @@ impl StructureColumn {
 }
 
 /// One key part of an index.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IndexPart {
     /// A column name, or a functional key part's expression.
     pub column: String,
@@ -115,7 +121,7 @@ impl fmt::Display for IndexPart {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Index {
     pub name: String,
     pub parts: Vec<IndexPart>,
@@ -151,7 +157,7 @@ impl Index {
 }
 
 /// A foreign key, from the referencing table to the referenced one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForeignKey {
     pub name: String,
     pub from: TableRef,
@@ -165,7 +171,7 @@ pub struct ForeignKey {
 }
 
 /// What the server knows about the table as a whole.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TableFacts {
     pub engine: Option<String>,
     pub collation: Option<String>,
@@ -190,7 +196,7 @@ impl TableFacts {
 }
 
 /// A table's or view's structure. Views have columns and the DDL only.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TableStructure {
     pub view: bool,
     pub columns: Vec<StructureColumn>,
@@ -213,10 +219,13 @@ pub struct TableStructure {
     pub oracle: bool,
     /// MariaDB: no `null` / `not null` on generated columns, `drop constraint` for checks.
     pub mariadb: bool,
+    /// PostgreSQL: `"names"` and PostgreSQL DDL.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub postgres: bool,
 }
 
 /// A check constraint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
     /// The condition as the server writes it: `total >= 0`.
@@ -315,7 +324,8 @@ pub const ORACLE_TYPES: [&str; 21] = [
 ];
 
 /// Where a new column goes.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Position {
     #[default]
     Last,
@@ -324,7 +334,8 @@ pub enum Position {
 }
 
 /// The Add column and Edit column form.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct NewColumn {
     pub name: String,
     /// From [`column_types`]: `varchar`, `int unsigned`.
@@ -429,6 +440,9 @@ pub fn column_definition(
     if s.oracle {
         return oracle_column_definition(name, c);
     }
+    if s.postgres {
+        return postgres::column_definition(name, c);
+    }
     let mut sql = format!(
         "{} {}",
         quote_ident(name),
@@ -531,6 +545,9 @@ pub fn add_column_sql(
     if s.oracle {
         return oracle_add_column(t, c, s);
     }
+    if s.postgres {
+        return postgres::add_column(t, c, s);
+    }
     let key = c.auto_increment.then(|| new_key(s));
     let def = column_definition(c, key, s)?;
     let sql = format!(
@@ -545,6 +562,9 @@ impl NewColumn {
     /// The form prefilled from an existing column of `s`: the inverse of
     /// [`column_definition`].
     pub fn from_existing(c: &StructureColumn, s: &TableStructure) -> NewColumn {
+        if s.postgres {
+            return postgres::from_existing(c, s);
+        }
         let (data_type, length) = split_type(&c.column_type, s.oracle);
         let extra = c.extra.to_ascii_lowercase();
         let i = s.columns.iter().position(|x| x.name == c.name);
@@ -695,7 +715,7 @@ pub fn modify_column_sql(
         (Some(_), None) | (None, Some(_)) => {
             return Err("a generated column stays generated: drop it and add a new one".into());
         }
-        (Some(a), Some(b)) if a.stored != b.stored && !s.oracle => {
+        (Some(a), Some(b)) if a.stored != b.stored && !s.oracle && !s.postgres => {
             return Err(
                 "MySQL cannot switch a generated column between stored and virtual: drop it \
                  and add it again"
@@ -706,6 +726,9 @@ pub fn modify_column_sql(
     }
     if s.oracle {
         return oracle_modify_column(t, old, new, s);
+    }
+    if s.postgres {
+        return postgres::modify_column(t, old, new, s);
     }
     // A column that already leads an index is a key: auto_increment needs no other.
     let keyed = s.indexes.iter().any(|i| {
@@ -800,8 +823,9 @@ pub fn statement_label(sql: &str) -> String {
     let rest = skip_names(rest);
     let verb = words(rest, 1);
     match verb.as_str() {
-        "rename" | "add" | "drop" | "change" => match words(rest, 2).as_str() {
-            two @ ("rename column" | "add column" | "change column" | "drop column") => two.into(),
+        "rename" | "add" | "drop" | "change" | "alter" => match words(rest, 2).as_str() {
+            two @ ("rename column" | "add column" | "change column" | "drop column"
+            | "alter column") => two.into(),
             _ => verb,
         },
         // Oracle: `modify ("C" as (…))`, `modify ("C" drop identity)`, `modify ("C" …)`.
@@ -1033,12 +1057,15 @@ pub fn default_sql(text: &str, data_type: &str, backslash: bool) -> Option<Strin
 }
 
 /// What an index is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// On the wire as its [`IndexKind::label`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IndexKind {
     Index,
     Unique,
     Fulltext,
     Spatial,
+    #[serde(rename = "primary key")]
     Primary,
     /// Oracle.
     Bitmap,
@@ -1056,6 +1083,9 @@ impl IndexKind {
     /// The kinds the Add index form offers on Oracle.
     pub const ORACLE: [Self; 4] = [Self::Index, Self::Unique, Self::Bitmap, Self::Primary];
 
+    /// The kinds the Add index form offers on PostgreSQL.
+    pub const POSTGRES: [Self; 3] = [Self::Index, Self::Unique, Self::Primary];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Index => "index",
@@ -1069,9 +1099,11 @@ impl IndexKind {
 }
 
 /// The Add index form. Parts name columns, never expressions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewIndex {
     /// Empty: the server picks one. Ignored for a primary key.
+    #[serde(default)]
     pub name: String,
     pub kind: IndexKind,
     pub parts: Vec<IndexPart>,
@@ -1087,6 +1119,9 @@ pub fn add_index_sql(t: &TableRef, i: &NewIndex, s: &TableStructure) -> Result<S
     }
     if s.oracle {
         return oracle_add_index(t, i);
+    }
+    if s.postgres {
+        return postgres::add_index(t, i);
     }
     let parts: Vec<String> = i
         .parts
@@ -1132,9 +1167,11 @@ pub const FK_ACTIONS: [&str; 4] = ["restrict", "cascade", "set null", "no action
 pub const ORACLE_FK_ACTIONS: [&str; 3] = ["no action", "cascade", "set null"];
 
 /// The Add foreign key form.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewForeignKey {
     /// Empty: the server names it.
+    #[serde(default)]
     pub name: String,
     /// Of this table, in order.
     pub columns: Vec<String>,
@@ -1145,6 +1182,7 @@ pub struct NewForeignKey {
     /// One of [`FK_ACTIONS`], or on Oracle of [`ORACLE_FK_ACTIONS`].
     pub on_delete: String,
     /// MySQL and MariaDB; ignored on Oracle.
+    #[serde(default)]
     pub on_update: String,
 }
 
@@ -1174,6 +1212,8 @@ pub fn add_foreign_key_sql(
     }
     let offered: &[&str] = if s.oracle {
         &ORACLE_FK_ACTIONS
+    } else if s.postgres {
+        &POSTGRES_FK_ACTIONS
     } else {
         &FK_ACTIONS
     };
@@ -1220,7 +1260,7 @@ pub fn add_foreign_key_sql(
 /// MySQL / MariaDB: no index of `from` starts with the key's columns in order, so the
 /// server adds one named after the key. Plain information, shown under the hints.
 pub fn foreign_key_index_note(k: &NewForeignKey, from: &TableStructure) -> Option<String> {
-    if from.oracle || k.columns.is_empty() {
+    if from.oracle || from.postgres || k.columns.is_empty() {
         return None;
     }
     let leads = |ix: &Index| {
@@ -1275,7 +1315,14 @@ pub fn foreign_key_hints(
         (_, true) => "MariaDB refuses a key whose column types differ (error 1005)",
         _ => "MySQL refuses a key whose column types differ (error 3780)",
     };
-    for (a, b) in k.columns.iter().zip(&k.ref_columns) {
+    // PostgreSQL compares key columns with an equality operator (integer to bigint
+    // works): its refusals come from the server.
+    for (a, b) in k
+        .columns
+        .iter()
+        .zip(&k.ref_columns)
+        .filter(|_| !from.postgres)
+    {
         let (Some(ca), Some(cb)) = (column(from, a), column(to, b)) else {
             continue;
         };
@@ -1404,6 +1451,16 @@ pub fn drop_column_sql(t: &TableRef, column: &str, s: &TableStructure) -> String
 /// `alter table … drop index …`, or `drop primary key`. Oracle: `drop index`, or the
 /// constraint the index enforces.
 pub fn drop_index_sql(t: &TableRef, index: &Index, s: &TableStructure) -> String {
+    if s.postgres {
+        return match &index.constraint {
+            Some(c) => s.drop_constraint_sql(t, c),
+            None => format!(
+                "drop index {}.{}",
+                s.ident(&t.database),
+                s.ident(&index.name)
+            ),
+        };
+    }
     match (&index.constraint, index.primary, s.oracle) {
         (_, true, _) => format!("alter table {} drop primary key", s.qualified(t)),
         (Some(c), _, true) => s.drop_constraint_sql(t, c),
@@ -1422,7 +1479,7 @@ pub fn drop_index_sql(t: &TableRef, index: &Index, s: &TableStructure) -> String
 
 /// `alter table … drop foreign key …`. The index the key used stays.
 pub fn drop_foreign_key_sql(t: &TableRef, name: &str, s: &TableStructure) -> String {
-    if s.oracle {
+    if s.oracle || s.postgres {
         return s.drop_constraint_sql(t, name);
     }
     format!(
@@ -1442,9 +1499,9 @@ pub fn rename_table_sql(t: &TableRef, to: &str, s: &TableStructure) -> Result<St
     if to.is_empty() || to == t.table {
         return Err("enter a new name".into());
     }
-    if s.oracle {
+    if s.oracle || s.postgres {
         let sql = format!("alter table {} rename to {}", s.qualified(t), s.ident(to));
-        return one_statement_in(sql, Engine::Oracle);
+        return one_statement(sql, s);
     }
     let new = TableRef {
         database: t.database.clone(),
@@ -1461,19 +1518,21 @@ pub fn truncate_table_sql(t: &TableRef, s: &TableStructure) -> String {
     format!("truncate table {}", s.qualified(t))
 }
 
-/// `drop table a.b`; on Oracle with `cascade`, `… cascade constraints`, which drops
-/// the other tables' keys that point here. `cascade` is ignored elsewhere.
+/// `drop table a.b`; with `cascade`, on Oracle `… cascade constraints`, which drops
+/// the other tables' keys that point here, and on PostgreSQL `… cascade`, which also
+/// drops the views on it. `cascade` is ignored elsewhere.
 pub fn drop_table_sql(t: &TableRef, cascade: bool, s: &TableStructure) -> String {
-    let cascade = if cascade && s.oracle {
-        " cascade constraints"
-    } else {
-        ""
+    let cascade = match (cascade, s.oracle, s.postgres) {
+        (true, true, _) => " cascade constraints",
+        (true, _, true) => " cascade",
+        _ => "",
     };
     format!("drop table {}{cascade}", s.qualified(t))
 }
 
 /// The New table draft: columns in list order, the primary key by column name.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct NewTable {
     pub name: String,
     /// `position` is ignored: the list order is the column order.
@@ -1515,6 +1574,9 @@ pub fn create_table_sql(
     }
     if t.columns.is_empty() {
         return Err("add a column".into());
+    }
+    if s.postgres {
+        return postgres::create_table(database, t, s);
     }
     let table = TableRef {
         database: database.to_owned(),
@@ -1600,7 +1662,7 @@ pub fn create_table_sql(
 
 impl TableStructure {
     fn ident(&self, name: &str) -> String {
-        if self.oracle {
+        if self.oracle || self.postgres {
             oracle_ident(name)
         } else {
             quote_ident(name)
@@ -1614,7 +1676,7 @@ impl TableStructure {
     /// `alter table … drop constraint …`: a check constraint, or on Oracle any
     /// constraint. MySQL writes `drop check`; MariaDB has no `drop check`.
     pub fn drop_constraint_sql(&self, t: &TableRef, name: &str) -> String {
-        let verb = if self.oracle || self.mariadb {
+        let verb = if self.oracle || self.mariadb || self.postgres {
             "constraint"
         } else {
             "check"
@@ -1875,6 +1937,8 @@ fn oracle_add_index(t: &TableRef, i: &NewIndex) -> Result<String, String> {
 fn one_statement(sql: String, s: &TableStructure) -> Result<String, String> {
     let engine = if s.oracle {
         Engine::Oracle
+    } else if s.postgres {
+        Engine::Postgres
     } else {
         Engine::Mysql
     };
@@ -1886,7 +1950,11 @@ fn one_statement_in(sql: String, engine: Engine) -> Result<String, String> {
 }
 
 fn one_statement_mode(sql: String, engine: Engine, backslash: bool) -> Result<String, String> {
-    if crate::split::split_in_mode(&sql, engine, backslash).len() == 1 {
+    let lexing = crate::split::Lexing {
+        backslash_escapes: backslash,
+        ..Default::default()
+    };
+    if crate::split::split_in_mode(&sql, engine, lexing).len() == 1 {
         Ok(sql)
     } else {
         Err("a field ends the statement (;); remove it".into())

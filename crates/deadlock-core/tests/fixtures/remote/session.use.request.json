@@ -1,0 +1,8 @@
+{
+  "id": 40,
+  "method": "session.use",
+  "params": {
+    "session": 2,
+    "schema": "shop_archive"
+  }
+}

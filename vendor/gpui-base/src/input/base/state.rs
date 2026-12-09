@@ -474,6 +474,12 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) soft_wrap: bool,
     pub(super) wrapping_indent: WrappingIndent,
     pub(super) scroll_beyond_last_line: Option<usize>,
+    /// Deadlock patch: the page this editor grows inside, see [`Self::grow_in`];
+    /// where the editor's top sits in the page's content (from the last prepaint);
+    /// a text offset to reveal by scrolling the page (search steps to a match).
+    pub(super) page_scroll: Option<ScrollHandle>,
+    pub(super) page_top: Pixels,
+    pub(super) page_reveal: Option<usize>,
     pub(super) cursor_surrounding_lines: Option<usize>,
     pub(super) blink_cursor: Entity<BlinkCursor>,
     pub(super) loading: bool,
@@ -1000,6 +1006,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             soft_wrap: true,
             wrapping_indent: WrappingIndent::default(),
             scroll_beyond_last_line: None,
+            page_scroll: None,
+            page_top: Pixels::ZERO,
+            page_reveal: None,
             cursor_surrounding_lines: None,
             blink_cursor,
             undo_manager,
@@ -3228,6 +3237,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         padding: ScrollPadding,
         cx: &mut Context<Self>,
     ) {
+        // Deadlock patch: an editor growing in a page reveals by scrolling the page.
+        if self.page_scroll.is_some() {
+            self.page_reveal = Some(offset);
+            cx.notify();
+        }
         let Some(last_layout) = self.last_layout.as_ref() else {
             return;
         };
@@ -13856,6 +13870,30 @@ impl InputBaseState<crate::input::TextareaMode> {
 
 /// Methods that only a source-code editor offers.
 impl InputBaseState<crate::input::EditorMode> {
+    /// Deadlock patch: be as tall as the text instead of scrolling it, inside a
+    /// page that scrolls with `page`. The caret is revealed by scrolling the page,
+    /// and only the rows the window shows are laid out.
+    pub fn grow_in(mut self, page: ScrollHandle) -> Self {
+        self.page_scroll = Some(page);
+        self.scroll_beyond_last_line = Some(0);
+        self
+    }
+
+    /// Deadlock patch: for an editor that grows in a page, how far below its top
+    /// the search panel floats to stay at the top of the page's viewport.
+    pub fn page_panel_offset(&self) -> Option<Pixels> {
+        let page = self.page_scroll.as_ref()?;
+        Some((-(self.page_top + page.offset().y)).max(Pixels::ZERO))
+    }
+
+    /// Deadlock patch: the editor's frame (search panel included) was prepainted
+    /// at `top` in window coordinates.
+    pub fn set_page_top(&mut self, top: Pixels) {
+        if let Some(page) = self.page_scroll.as_ref() {
+            self.page_top = top - page.bounds().top() - page.offset().y;
+        }
+    }
+
     /// Create a source-code editor state.
     ///
     /// Default options: line numbers on, tab size 2 with soft tabs, indent

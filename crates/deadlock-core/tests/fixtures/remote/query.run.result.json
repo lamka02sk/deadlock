@@ -1,0 +1,72 @@
+{
+  "id": 30,
+  "result": {
+    "statements": [
+      {
+        "text": "insert into orders (note) values ('rush')",
+        "elapsed_ms": 3,
+        "results": [
+          {
+            "columns": [],
+            "affected_rows": 1
+          }
+        ],
+        "messages": []
+      },
+      {
+        "text": "select id, note, total from orders",
+        "elapsed_ms": 41,
+        "results": [
+          {
+            "result": 9,
+            "columns": [
+              {
+                "name": "id",
+                "type": "LONG"
+              },
+              {
+                "name": "note",
+                "type": "BLOB"
+              },
+              {
+                "name": "total",
+                "type": "NEWDECIMAL"
+              }
+            ],
+            "rows": {
+              "from": 0,
+              "rows": [
+                [
+                  "1",
+                  "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                  null
+                ]
+              ],
+              "cut": [
+                [
+                  0,
+                  1
+                ]
+              ],
+              "loaded": 500,
+              "end": false,
+              "capped": false
+            }
+          }
+        ],
+        "messages": []
+      },
+      {
+        "text": "select nope from orders",
+        "elapsed_ms": 1,
+        "error": "ERROR 1054 (42S22): Unknown column 'nope' in 'field list'",
+        "results": [],
+        "messages": []
+      }
+    ],
+    "tx": {
+      "manual": true,
+      "open": true
+    }
+  }
+}

@@ -39,6 +39,8 @@ pub(super) struct Files {
     rows: Vec<FileRow>,
     found: usize,
     collapsed: HashSet<PathBuf>,
+    /// The folder last opened or closed, for its chevron's turn.
+    turned: Option<crate::motion::Recent<PathBuf>>,
     /// Folders made here that hold no `.sql` file yet, listed anyway.
     made: HashSet<PathBuf>,
     filter: Option<(Entity<InputState>, Subscription)>,
@@ -73,6 +75,7 @@ impl Files {
             rows: Vec::new(),
             found: 0,
             collapsed: HashSet::new(),
+            turned: None,
             made: HashSet::new(),
             filter: None,
             rename: None,
@@ -272,6 +275,7 @@ impl Shell {
         self.files.selected = Some(row.path.clone());
         window.focus(&self.files.focus, cx);
         if row.folder {
+            crate::motion::Recent::mark(&mut self.files.turned, row.path.clone());
             if !self.files.collapsed.remove(&row.path) {
                 self.files.collapsed.insert(row.path);
             }
@@ -762,12 +766,13 @@ fn render_row(shell: &Shell, ix: usize, row: &FileRow, cx: &mut Context<Shell>) 
                 .when(on, |d| d.bg(p.sel))
                 .when(!on, |d| d.hover(|s| s.bg(p.hover)))
                 .when(row.folder, |d| {
-                    d.child(icon(
-                        if row.expanded {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        },
+                    d.child(crate::motion::chevron(
+                        row.expanded,
+                        crate::motion::Recent::serial(
+                            shell.files.turned.as_ref(),
+                            crate::motion::QUICK,
+                            |k| *k == row.path,
+                        ),
                         p.tx3,
                     ))
                 })

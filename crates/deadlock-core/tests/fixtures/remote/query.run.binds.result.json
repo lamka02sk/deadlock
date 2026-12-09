@@ -1,0 +1,14 @@
+{
+  "id": 34,
+  "result": {
+    "binds": [
+      "$1",
+      "$2"
+    ],
+    "statements": [],
+    "tx": {
+      "manual": false,
+      "open": false
+    }
+  }
+}

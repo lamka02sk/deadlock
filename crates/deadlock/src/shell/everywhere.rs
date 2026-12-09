@@ -185,11 +185,6 @@ impl Everywhere {
     }
 }
 
-/// Whether the focus is in a text field or the editor, where Shift belongs to typing.
-fn typing(window: &Window) -> bool {
-    window.context_stack().iter().any(|c| c.contains("Input"))
-}
-
 impl Shell {
     pub(super) fn on_modifiers(
         &mut self,
@@ -197,10 +192,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.shift.modifiers(e.modifiers, Instant::now())
-            && self.everywhere.is_none()
-            && !typing(window)
-        {
+        // Also from text fields and the editor: a clean tap has no key while Shift is
+        // down, so typing capitals or Shift+arrows never counts.
+        if self.shift.modifiers(e.modifiers, Instant::now()) && self.everywhere.is_none() {
             self.open_everywhere(window, cx);
         }
     }
@@ -612,98 +606,104 @@ pub(super) fn palette(shell: &Shell, cx: &mut Context<Shell>) -> Option<AnyEleme
         })
         .collect();
     Some(
-        div()
-            .id("everywhere")
-            .key_context(CONTEXT)
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .justify_center()
-            .pt(px(72.))
-            .bg(hsla(0., 0., 0., 0.3))
-            .on_action(cx.listener(|this, _: &input::Escape, window, cx| {
-                this.close_everywhere(window, cx);
-            }))
-            .on_action(
-                cx.listener(|this, _: &EverywherePrev, _, cx| this.everywhere_nav(false, cx)),
-            )
-            .on_action(cx.listener(|this, _: &EverywhereNext, _, cx| this.everywhere_nav(true, cx)))
-            .on_mouse_down(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_everywhere(window, cx)),
-            )
-            .child(
-                div()
-                    .id("everywhere-panel")
-                    .w(px(640.))
-                    .max_h(px(560.))
-                    .p(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .bg(p.bg)
-                    .text_color(p.tx)
-                    .border_1()
-                    .border_color(p.line)
-                    .rounded(RADIUS)
-                    // Clicks inside stay inside: the backdrop's closes the palette.
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation()
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Styled::h(Input::new(&e.input), px(32.))),
-                            )
-                            .child(
-                                Checkbox::new("everywhere-all")
-                                    .checked(e.all)
-                                    .label("All connections")
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        if let Some(e) = &mut this.everywhere {
-                                            e.all = *checked;
-                                        }
-                                        this.run_everywhere(cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .gap(px(8.))
-                            .text_size(small_size())
-                            .text_color(p.tx3)
-                            .child(scope)
-                            .child(status),
-                    )
-                    .children(notes)
-                    .child(
-                        div()
-                            .id("everywhere-list")
-                            .track_scroll(&e.scroll)
-                            .overflow_y_scroll()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .children(rows),
-                    )
-                    .child(
-                        div()
-                            .text_size(small_size())
-                            .text_color(p.tx3)
-                            .child("↑ ↓ move   Enter open   Esc close"),
-                    ),
-            )
-            .into_any_element(),
+        crate::motion::scrim(
+            div()
+                .id("everywhere")
+                .key_context(CONTEXT)
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .justify_center()
+                .pt(px(72.))
+                .bg(hsla(0., 0., 0., 0.3))
+                .on_action(cx.listener(|this, _: &input::Escape, window, cx| {
+                    this.close_everywhere(window, cx);
+                }))
+                .on_action(
+                    cx.listener(|this, _: &EverywherePrev, _, cx| this.everywhere_nav(false, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &EverywhereNext, _, cx| this.everywhere_nav(true, cx)),
+                )
+                .on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_everywhere(window, cx)),
+                )
+                .child(crate::motion::card(
+                    div()
+                        .id("everywhere-panel")
+                        .w(px(640.))
+                        .max_h(px(560.))
+                        .p(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .bg(p.bg)
+                        .text_color(p.tx)
+                        .border_1()
+                        .border_color(p.line)
+                        .rounded(RADIUS)
+                        // Clicks inside stay inside: the backdrop's closes the palette.
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation()
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Styled::h(Input::new(&e.input), px(32.))),
+                                )
+                                .child(
+                                    Checkbox::new("everywhere-all")
+                                        .checked(e.all)
+                                        .label("All connections")
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            if let Some(e) = &mut this.everywhere {
+                                                e.all = *checked;
+                                            }
+                                            this.run_everywhere(cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .gap(px(8.))
+                                .text_size(small_size())
+                                .text_color(p.tx3)
+                                .child(scope)
+                                .child(status),
+                        )
+                        .children(notes)
+                        .child(
+                            div()
+                                .id("everywhere-list")
+                                .track_scroll(&e.scroll)
+                                .overflow_y_scroll()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .children(rows),
+                        )
+                        .child(
+                            div()
+                                .text_size(small_size())
+                                .text_color(p.tx3)
+                                .child("↑ ↓ move   Enter open   Esc close"),
+                        ),
+                    "card-in",
+                )),
+            "scrim-in",
+        )
+        .into_any_element(),
     )
 }
 
