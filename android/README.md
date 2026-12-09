@@ -53,9 +53,10 @@ anything. One class at a time:
 ./gradlew assembleRelease
 ```
 
-builds with R8 and resource shrinking. The version is the desktop's, read from
-`crates/deadlock/Cargo.toml`; the version code follows from it (`0.2.0` is `200`). Without a
-key it writes an unsigned APK, `app/build/outputs/apk/release/app-release-unsigned.apk`.
+builds with R8 and resource shrinking. The version is the desktop's: `versionName` and
+`versionCode` in `app/build.gradle.kts` are written out (`0.2.0` is `200`), and the build
+stops when they differ from `crates/deadlock/Cargo.toml`. Without a key it writes an
+unsigned APK, `app/build/outputs/apk/release/app-release-unsigned.apk`.
 
 To sign it, keep the keystore and its passwords outside this repository and pass them as
 Gradle properties (for example in `~/.gradle/gradle.properties`) or environment variables:
@@ -79,6 +80,13 @@ With the four values set, `./gradlew assembleRelease` writes
 app must be signed with the same key.
 
 ## Releases
+
+A release bumps `versionName` and `versionCode` in `app/build.gradle.kts` together with
+the desktop's version, and adds `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt`
+(at most 500 characters) at the repository root. That folder is the app's store listing:
+F-Droid reads its texts, icon and screenshots from the tagged commit.
+[`packaging/fdroid/`](../packaging/fdroid/README.md) holds the F-Droid build recipe and
+how to submit it.
 
 CI runs `./gradlew test` on every push. On a tag it also builds the signed release APK and
 attaches it to the tag's GitHub release as `Deadlock-<version>.apk`. That job reads four
