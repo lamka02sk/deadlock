@@ -17,6 +17,7 @@ use gpui_kit::{
 };
 
 use crate::assets::Icon;
+use crate::motion::{self, Recent};
 use crate::results::{Grid, duration, grid_actions, grid_text, shown};
 use crate::theme::{Palette, RADIUS, mono_font, ui_font, ui_size};
 use crate::ui::Clickable as _;
@@ -76,6 +77,10 @@ pub struct ResultBlock {
     editor: WeakEntity<EditorState>,
     _ticker: Option<Task<()>>,
     _grid: Option<Subscription>,
+    /// When the block appeared and when its rows came, for their fades: the editor
+    /// mounts a block again whenever it scrolls into view, and that must not replay them.
+    appeared: Option<Recent<()>>,
+    filled: Option<Recent<()>>,
 }
 
 impl EventEmitter<BlockEvent> for ResultBlock {}
@@ -110,7 +115,10 @@ impl ResultBlock {
             editor,
             _ticker: None,
             _grid: None,
+            appeared: None,
+            filled: None,
         };
+        Recent::mark(&mut this.appeared, ());
         this.set_body(Body::Running(Instant::now()), cx);
         this
     }
@@ -134,6 +142,9 @@ impl ResultBlock {
                 }
             })
         });
+        if matches!(body, Body::Rows(_)) {
+            Recent::mark(&mut self.filled, ());
+        }
         self.body = body;
         cx.notify();
     }
@@ -456,8 +467,8 @@ impl Render for ResultBlock {
                 this.grid_height = Some(h);
                 cx.notify();
             }))
-            .child(
-                div()
+            .child({
+                let card = div()
                     .relative()
                     .size_full()
                     .flex()
@@ -468,8 +479,21 @@ impl Render for ResultBlock {
                     .bg(p.bg)
                     .overflow_hidden()
                     .child(header)
-                    .children(grid),
-            )
+                    .children(grid.map(|grid| {
+                        match Recent::serial(self.filled.as_ref(), motion::STANDARD, |_| true) {
+                            Some(serial) => {
+                                motion::fade_in(grid, ("rows-in", serial), motion::STANDARD)
+                                    .into_any_element()
+                            }
+                            None => grid.into_any_element(),
+                        }
+                    }));
+                match Recent::serial(self.appeared.as_ref(), motion::STANDARD, |_| true) {
+                    Some(serial) => motion::fade_in(card, ("block-in", serial), motion::STANDARD)
+                        .into_any_element(),
+                    None => card.into_any_element(),
+                }
+            })
             .children(handle)
     }
 }

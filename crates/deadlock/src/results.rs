@@ -37,6 +37,11 @@ pub struct Ended;
 
 impl gpui_kit::EventEmitter<Ended> for TableState<Grid> {}
 
+/// What the statement printed while the grid's later pages streamed, for Messages.
+pub struct Printed(pub Vec<String>);
+
+impl gpui_kit::EventEmitter<Printed> for TableState<Grid> {}
+
 actions!(
     grid,
     [
@@ -1843,10 +1848,17 @@ impl TableDelegate for Grid {
         self.fetching = true;
         let rx = self.rt.spawn(async move {
             let page = stream.next_page().await;
-            (stream, page)
+            let printed = if page.is_none() {
+                stream.trailing_output().await
+            } else {
+                Vec::new()
+            };
+            (stream, page, printed)
         });
         cx.spawn(async move |table, cx| {
-            let Ok((stream, page)) = rx.await else { return };
+            let Ok((stream, page, printed)) = rx.await else {
+                return;
+            };
             let _ = table.update(cx, |t, cx| {
                 let g = t.delegate_mut();
                 if !g.fetching {
@@ -1866,6 +1878,9 @@ impl TableDelegate for Grid {
                     None => {
                         let more = g.next.is_some();
                         t.refresh(cx);
+                        if !printed.is_empty() {
+                            cx.emit(Printed(printed));
+                        }
                         if more {
                             cx.emit(Ended);
                         }

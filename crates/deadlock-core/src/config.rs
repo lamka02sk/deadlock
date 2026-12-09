@@ -419,8 +419,14 @@ pub struct ServerConfig {
     /// Redis: `CONFIG SET`; `persist` means the server has a config file that
     /// `CONFIG REWRITE` can write.
     pub redis: bool,
+    /// PostgreSQL: `ALTER SYSTEM` (kept in `postgresql.auto.conf`), then
+    /// `pg_reload_conf()`. Byte and second values are converted to the setting's unit.
+    pub postgres: bool,
     /// Where changes apply, when that needs saying: an Oracle pluggable database.
     pub container: Option<String>,
+    /// PostgreSQL 15 and later, without superuser: the settings this role was granted
+    /// `ALTER SYSTEM` on, the only ones it can change. `None`: no such limit.
+    pub settable: Option<std::collections::HashSet<String>>,
 }
 
 impl ServerConfig {
@@ -439,6 +445,20 @@ impl ServerConfig {
             }
             return (p.applies == Applies::Fixed).then(|| {
                 "Redis cannot change this while it runs. Set it in redis.conf, then restart.".into()
+            });
+        }
+        if self.postgres {
+            if self.settable.as_ref().is_some_and(|s| !s.contains(&p.name)) {
+                return Some(
+                    "Changing this needs a superuser, or ALTER SYSTEM granted on this \
+                     setting: the value is shown only."
+                        .into(),
+                );
+            }
+            return (p.applies == Applies::Fixed).then(|| {
+                "PostgreSQL fixes this when the server is built or its data directory is \
+                 created: it cannot be changed."
+                    .into()
             });
         }
         if self.oracle {
@@ -481,6 +501,11 @@ impl ServerConfig {
         if self.oracle {
             return (p.applies != Applies::Fixed).then_some("ALTER SYSTEM");
         }
+        if self.postgres {
+            return (p.applies != Applies::Fixed).then_some(
+                "A superuser, or a role granted ALTER SYSTEM on the parameter (PostgreSQL 15+)",
+            );
+        }
         match (self.persist, p.applies) {
             (_, Applies::Fixed) => None,
             (true, Applies::Restart) => {
@@ -511,6 +536,16 @@ impl ServerConfig {
         }
         if self.oracle {
             return self.oracle_statement(p, c).map(|s| vec![s]);
+        }
+        if self.postgres {
+            return Ok(vec![match &c.value {
+                NewValue::Default => format!("ALTER SYSTEM RESET {}", p.name),
+                NewValue::Set(v) => format!(
+                    "ALTER SYSTEM SET {} = {}",
+                    p.name,
+                    quote_str(&postgres_value(p, &p.check(v)?), false)
+                ),
+            }]);
         }
         let name = &p.name;
         let value = match &c.value {
@@ -570,6 +605,9 @@ impl ServerConfig {
     /// The statement that makes `changes` survive a restart, run after them: Redis's
     /// `CONFIG REWRITE` when a change asks to persist.
     pub fn trailer(&self, changes: &[ConfigChange]) -> Option<&'static str> {
+        if self.postgres {
+            return (!changes.is_empty()).then_some("SELECT pg_reload_conf()");
+        }
         (self.redis && changes.iter().any(|c| c.mode == Mode::Persist)).then_some("CONFIG REWRITE")
     }
 
@@ -627,6 +665,59 @@ impl ServerConfig {
                 }
             }
         })
+    }
+}
+
+/// A checked value in the unit PostgreSQL reads: bytes as `kB` … `TB` (every byte
+/// setting counts in kB or more), seconds as `s`, anything else as it is.
+fn postgres_value(p: &ConfigParam, v: &str) -> String {
+    let Ok(n) = v.parse::<i128>() else {
+        return v.to_owned();
+    };
+    match p.unit {
+        Some(Unit::Bytes) => {
+            let unit = [
+                ("TB", 1i128 << 40),
+                ("GB", 1 << 30),
+                ("MB", 1 << 20),
+                ("kB", 1 << 10),
+            ]
+            .into_iter()
+            .find(|(_, m)| n != 0 && n % m == 0);
+            match unit {
+                Some((u, m)) => format!("{}{u}", n / m),
+                None => format!("{n}B"),
+            }
+        }
+        Some(Unit::Seconds) => format!("{n}s"),
+        None => v.to_owned(),
+    }
+}
+
+/// The category of a PostgreSQL setting, from the category `pg_settings` gives it.
+pub fn postgres_category(category: &str) -> Category {
+    let c = category.to_ascii_lowercase();
+    if c.starts_with("connections and authentication / authentication") || c.contains("/ ssl") {
+        Category::Security
+    } else if c.starts_with("connections and authentication") {
+        Category::Connections
+    } else if c.starts_with("resource usage") {
+        Category::Memory
+    } else if c.starts_with("write-ahead log") {
+        Category::Persistence
+    } else if c.starts_with("replication") {
+        Category::Replication
+    } else if c.starts_with("query tuning") {
+        Category::Optimizer
+    } else if c.starts_with("reporting and logging")
+        || c.starts_with("statistics")
+        || c.starts_with("monitoring")
+    {
+        Category::Logging
+    } else if c.contains("locale and formatting") {
+        Category::CharacterSets
+    } else {
+        Category::Other
     }
 }
 

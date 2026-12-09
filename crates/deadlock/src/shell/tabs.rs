@@ -283,6 +283,11 @@ impl Shell {
                     self.open_table(&conn, table.clone(), View::Structure, window, cx);
                 }
             }
+            TabEvent::EditObject(object) => {
+                if let Some(conn) = conn {
+                    self.open_object(&conn, object.clone(), None, window, cx);
+                }
+            }
             TabEvent::SchemaChanged(database) => {
                 if let Some(conn) = conn
                     && matches!(self.conns.get(&conn), Some(Conn::Connected(_)))

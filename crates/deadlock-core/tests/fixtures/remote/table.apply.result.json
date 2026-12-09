@@ -1,0 +1,42 @@
+{
+  "id": 27,
+  "result": {
+    "view": 5,
+    "columns": [
+      {
+        "name": "id",
+        "type": "int unsigned",
+        "nullable": false,
+        "auto_increment": true,
+        "generated": false,
+        "binary": false
+      }
+    ],
+    "key": [
+      0
+    ],
+    "estimated_rows": 1200,
+    "sql": "select `id` from `shop`.`orders`\norder by \nid\n, `id`",
+    "rows": {
+      "from": 0,
+      "rows": [
+        [
+          "1"
+        ]
+      ],
+      "cut": [],
+      "loaded": 500,
+      "end": false,
+      "capped": false
+    },
+    "pending": {
+      "count": 0,
+      "summary": "",
+      "rows": []
+    },
+    "tx": {
+      "manual": true,
+      "open": true
+    }
+  }
+}

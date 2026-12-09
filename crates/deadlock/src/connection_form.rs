@@ -679,7 +679,7 @@ impl Render for ConnectionForm {
             }));
 
         let database_label = match engine {
-            Engine::Mysql | Engine::Mariadb => "Database",
+            Engine::Mysql | Engine::Mariadb | Engine::Postgres => "Database",
             Engine::Oracle if self.sid(cx) => "SID",
             Engine::Oracle => "Service name",
             Engine::Redis => "Database index",
@@ -714,6 +714,13 @@ impl Render for ConnectionForm {
                         "Thin is built in and needs nothing installed."
                     },
                 ))
+            } else if engine == Engine::Postgres {
+                div().flex().flex_col().gap(px(6.)).child(database).child(
+                    div().text_size(small_size()).text_color(p.tx3).child(
+                        "One connection opens one database; its schemas are listed under it. \
+                         Empty: the database named after the user.",
+                    ),
+                )
             } else {
                 database
             };

@@ -1,0 +1,17 @@
+{
+  "id": 31,
+  "result": {
+    "confirm": {
+      "text": "DELETE without WHERE deletes every row of the table.",
+      "statements": [
+        "delete from orders"
+      ],
+      "danger": true
+    },
+    "statements": [],
+    "tx": {
+      "manual": false,
+      "open": false
+    }
+  }
+}

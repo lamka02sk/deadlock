@@ -127,6 +127,16 @@ pub fn set_reduce_motion_preference(preference: ReduceMotionPreference, cx: &mut
     }
 }
 
+/// Deadlock patch: the last reading of the system's preference, whatever the
+/// application chose with [`set_reduce_motion_preference`] (false until one arrives).
+/// An application whose own "animations off" switch takes the flag over still needs
+/// the system's answer for motion it gates separately, such as wheel smoothing.
+pub fn system_reduce_motion(cx: &App) -> bool {
+    cx.try_global::<SystemReduceMotion>()
+        .and_then(|state| state.system)
+        .unwrap_or(false)
+}
+
 /// Whether the application runs on GPUI's deterministic test scheduler,
 /// which must not be woken by a platform answering from its own thread.
 fn is_test_scheduler(cx: &App) -> bool {

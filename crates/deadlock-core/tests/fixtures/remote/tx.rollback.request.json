@@ -1,0 +1,7 @@
+{
+  "id": 38,
+  "method": "tx.rollback",
+  "params": {
+    "session": 2
+  }
+}

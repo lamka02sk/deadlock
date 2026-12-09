@@ -1,0 +1,9 @@
+build/
+.gradle/
+local.properties
+.kotlin/
+*.iml
+.idea/
+# Release keys live outside the repository.
+*.jks
+*.keystore

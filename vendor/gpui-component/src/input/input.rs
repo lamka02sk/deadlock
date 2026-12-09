@@ -18,6 +18,7 @@ use crate::{IconName, Size};
 use crate::{RoleOverride, Selectable, StyledExt, h_flex};
 use crate::{Sizable, StyleSized};
 use gpui_base::InputBase as BaseInput;
+use gpui_base::ElementExt as _;
 use gpui_base::input::Editor as BaseEditor;
 use gpui_base::{LayoutDirection, LogicalStyledExt as _};
 use rust_i18n::t;
@@ -558,8 +559,31 @@ impl Input {
         input_state: TextInputState,
         gutter_style: GutterStyle,
         search_panel: Option<AnyElement>,
-        _: &Window,
+        cx: &App,
     ) -> impl IntoElement {
+        // Deadlock patch: an editor growing in a page floats its search panel
+        // over its rows, at the top of the page's viewport.
+        if let TextInputState::Editor(state) = &input_state
+            && let Some(top) = state.read(cx).page_panel_offset()
+        {
+            let frame = state.clone();
+            return v_flex()
+                .size_full()
+                .relative()
+                .on_prepaint(move |bounds, _, cx| {
+                    frame.update(cx, |state, _| state.set_page_top(bounds.top()))
+                })
+                .child(
+                    div().relative().flex_1().child(
+                        BaseEditor::new(state)
+                            .with_line_number_renderer(gutter_style)
+                            .into_any_element(),
+                    ),
+                )
+                .children(
+                    search_panel.map(|p| div().absolute().left_0().right_0().top(top).child(p)),
+                );
+        }
         v_flex().size_full().children(search_panel).child(
             div().relative().flex_1().child(match input_state {
                 TextInputState::Editor(state) => BaseEditor::new(&state)
@@ -888,7 +912,7 @@ impl RenderOnce for Input {
                     state.clone(),
                     self.gutter_style,
                     overlays.search,
-                    window,
+                    cx,
                 ))
             })
             .when(!presentation.is_multi_line(), |this| {

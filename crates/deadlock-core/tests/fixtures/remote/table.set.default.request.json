@@ -1,0 +1,13 @@
+{
+  "id": 20,
+  "method": "table.set",
+  "params": {
+    "view": 5,
+    "row": {
+      "added": 0
+    },
+    "column": 2,
+    "value": null,
+    "default": true
+  }
+}

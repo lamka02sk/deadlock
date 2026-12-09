@@ -47,6 +47,47 @@ services:
       retries: 60
       start_period: 30s
 
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: deadlock
+      POSTGRES_PASSWORD: deadlock
+      POSTGRES_DB: deadlock
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "deadlock", "-d", "deadlock"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # PostgreSQL over TLS for the Encryption tests: the test certificate in
+  # crates/deadlock-core/tests/fixtures/tls (signed by a test CA nobody trusts, valid
+  # for `localhost`), and TCP sign-ins over TLS only. The key is copied out so the
+  # server can own it, as it insists.
+  postgres-tls:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: deadlock
+      POSTGRES_PASSWORD: deadlock
+      POSTGRES_DB: deadlock
+    volumes:
+      - ./crates/deadlock-core/tests/fixtures/tls:/tls:ro
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        install -o postgres -g postgres -m 600 /tls/server.key /tmp/server.key &&
+        exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tls/server.crt
+        -c ssl_key_file=/tmp/server.key -c hba_file=/tls/pg_hba.conf
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "deadlock", "-d", "deadlock"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
   redis:
     image: redis:8
     command: ["redis-server", "--requirepass", "deadlock"]

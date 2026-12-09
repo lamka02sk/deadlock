@@ -116,6 +116,7 @@ pub(super) fn table_info(conn: &Connection, t: &TableRef) -> Result<TableInfo> {
         estimated_rows: num(kind, 1),
         backslash_escapes: false,
         oracle: true,
+        postgres: false,
         read_only: external
             .then_some("External tables open read-only: Oracle cannot change their rows."),
     })

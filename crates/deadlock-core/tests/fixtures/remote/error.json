@@ -1,0 +1,7 @@
+{
+  "id": 5,
+  "error": {
+    "code": "unknown_method",
+    "message": "no method foo.bar"
+  }
+}

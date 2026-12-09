@@ -1,0 +1,21 @@
+{
+  "id": 91,
+  "method": "connection.test",
+  "params": {
+    "project": "/home/me/shop",
+    "config": {
+      "id": "",
+      "name": "Shop staging",
+      "engine": "mysql",
+      "host": "db.internal",
+      "port": 3306,
+      "database": "shop",
+      "user": "app",
+      "environment": "staging",
+      "encryption": "prefer",
+      "read_only": false,
+      "keychain": true
+    },
+    "password": "hunter2"
+  }
+}

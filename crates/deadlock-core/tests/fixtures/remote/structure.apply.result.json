@@ -1,0 +1,231 @@
+{
+  "id": 68,
+  "result": {
+    "structure": {
+      "view": false,
+      "columns": [
+        {
+          "name": "id",
+          "column_type": "int unsigned",
+          "nullable": false,
+          "default": null,
+          "generated": null,
+          "extra": "auto_increment",
+          "comment": "",
+          "primary_key": true,
+          "foreign_key": false,
+          "charset": null,
+          "collation": null,
+          "on_update": null,
+          "srid": null,
+          "check": null
+        },
+        {
+          "name": "status",
+          "column_type": "varchar(10)",
+          "nullable": false,
+          "default": "'new'",
+          "generated": null,
+          "extra": "",
+          "comment": "order state",
+          "primary_key": false,
+          "foreign_key": false,
+          "charset": "utf8mb4",
+          "collation": "utf8mb4_0900_ai_ci",
+          "on_update": null,
+          "srid": null,
+          "check": null
+        },
+        {
+          "name": "customer_id",
+          "column_type": "int",
+          "nullable": true,
+          "default": null,
+          "generated": null,
+          "extra": "",
+          "comment": "",
+          "primary_key": false,
+          "foreign_key": true,
+          "charset": null,
+          "collation": null,
+          "on_update": null,
+          "srid": null,
+          "check": null
+        },
+        {
+          "name": "total",
+          "column_type": "decimal(10,2)",
+          "nullable": true,
+          "default": null,
+          "generated": {
+            "expression": "(`qty` * `price`)",
+            "stored": false
+          },
+          "extra": "VIRTUAL GENERATED",
+          "comment": "",
+          "primary_key": false,
+          "foreign_key": false,
+          "charset": null,
+          "collation": null,
+          "on_update": null,
+          "srid": null,
+          "check": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "PRIMARY",
+          "parts": [
+            {
+              "column": "id",
+              "expression": false,
+              "descending": false,
+              "prefix": null
+            }
+          ],
+          "kind": "BTREE",
+          "unique": true,
+          "primary": true,
+          "constraint": null
+        },
+        {
+          "name": "orders_status",
+          "parts": [
+            {
+              "column": "status",
+              "expression": false,
+              "descending": true,
+              "prefix": 4
+            }
+          ],
+          "kind": "BTREE",
+          "unique": false,
+          "primary": false,
+          "constraint": null
+        }
+      ],
+      "foreign_keys": [
+        {
+          "name": "orders_customer",
+          "from": {
+            "database": "shop",
+            "table": "orders"
+          },
+          "from_columns": [
+            "customer_id"
+          ],
+          "to": {
+            "database": "shop",
+            "table": "customers"
+          },
+          "to_columns": [
+            "id"
+          ],
+          "on_delete": "cascade",
+          "on_update": "restrict"
+        }
+      ],
+      "referenced_by": [],
+      "facts": {
+        "engine": "InnoDB",
+        "collation": "utf8mb4_0900_ai_ci",
+        "rows": 12,
+        "data_bytes": 16384,
+        "index_bytes": 16384,
+        "comment": "orders",
+        "tablespace": null
+      },
+      "checks": [
+        {
+          "name": "orders_total",
+          "condition": "(`total` >= 0)",
+          "enabled": true
+        }
+      ],
+      "checks_unsupported": false,
+      "ddl": "CREATE TABLE `orders` (…)",
+      "backslash_escapes": true,
+      "oracle": false,
+      "mariadb": false,
+      "forms": [
+        {
+          "name": "id",
+          "data_type": "int unsigned",
+          "length": "",
+          "nullable": false,
+          "default": "",
+          "auto_increment": true,
+          "comment": "",
+          "position": "first",
+          "on_update": false,
+          "collation": null,
+          "generated": null,
+          "invisible": false,
+          "srid": null,
+          "check": null
+        },
+        {
+          "name": "status",
+          "data_type": "varchar",
+          "length": "10",
+          "nullable": false,
+          "default": "'new'",
+          "auto_increment": false,
+          "comment": "order state",
+          "position": {
+            "after": "id"
+          },
+          "on_update": false,
+          "collation": null,
+          "generated": null,
+          "invisible": false,
+          "srid": null,
+          "check": null
+        },
+        {
+          "name": "customer_id",
+          "data_type": "int",
+          "length": "",
+          "nullable": true,
+          "default": "",
+          "auto_increment": false,
+          "comment": "",
+          "position": {
+            "after": "status"
+          },
+          "on_update": false,
+          "collation": null,
+          "generated": null,
+          "invisible": false,
+          "srid": null,
+          "check": null
+        },
+        {
+          "name": "total",
+          "data_type": "decimal",
+          "length": "10,2",
+          "nullable": true,
+          "default": "",
+          "auto_increment": false,
+          "comment": "",
+          "position": {
+            "after": "customer_id"
+          },
+          "on_update": false,
+          "collation": null,
+          "generated": {
+            "expression": "(`qty` * `price`)",
+            "stored": false
+          },
+          "invisible": false,
+          "srid": null,
+          "check": null
+        }
+      ]
+    },
+    "tx": {
+      "manual": false,
+      "open": false
+    }
+  }
+}

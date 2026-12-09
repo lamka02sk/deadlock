@@ -9,6 +9,7 @@ use deadlock_core::cache::SchemaCache;
 use deadlock_core::connection::Engine;
 use deadlock_core::driver::{NodeKind, ObjectNode, ObjectPath};
 use deadlock_core::schema::{ConnectionTree, Load, NodeId, Query, Row, RowKind};
+use gpui_kit::ElementId;
 use gpui_kit::component::input::{self, Input, InputEvent, InputState};
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -23,6 +24,7 @@ use gpui_kit::{
 use super::{Conn, Shell, type_label};
 use crate::app::Db;
 use crate::assets::{Icon, icon};
+use crate::motion::{self, Recent};
 use crate::theme::{Palette, RADIUS, row_height, small_size, tab_height};
 use crate::ui::Clickable as _;
 use crate::ui::square_button;
@@ -248,6 +250,10 @@ impl Shell {
             Ok(nodes) => {
                 self.tree.status.remove(&id);
                 self.save_cache(&id, &nodes, cx);
+                // Children replacing the Loading row fade in; a reload does not.
+                if self.tree.node(&id).is_some_and(|n| n.children.is_none()) {
+                    crate::motion::Recent::mark(&mut self.revealed, id.clone());
+                }
                 if self.tree.set_children(&id, nodes) {
                     self.fresh.insert(id.clone());
                 }
@@ -360,7 +366,9 @@ impl Shell {
         }
         if row_open == Some(false) {
             self.ensure_loaded(id, cx);
+            crate::motion::Recent::mark(&mut self.revealed, id.clone());
         }
+        crate::motion::Recent::mark(&mut self.turned, id.clone());
         self.rebuild(cx);
     }
 
@@ -652,7 +660,23 @@ fn row_icon(row: &Row, p: &Palette) -> Option<gpui_kit::Svg> {
     })
 }
 
+/// A tree row; the children a toggle or a load just showed fade in.
 fn render_row(shell: &Shell, ix: usize, row: &Row, cx: &mut Context<Shell>) -> AnyElement {
+    let element = row_element(shell, ix, row, cx);
+    match Recent::serial(shell.revealed.as_ref(), motion::STANDARD, |k| {
+        row.id.len() > k.len() && row.id.starts_with(k)
+    }) {
+        Some(serial) => motion::fade_in(
+            div().child(element),
+            ElementId::NamedInteger(format!("reveal-{serial}").into(), ix as u64),
+            motion::STANDARD,
+        )
+        .into_any_element(),
+        None => element,
+    }
+}
+
+fn row_element(shell: &Shell, ix: usize, row: &Row, cx: &mut Context<Shell>) -> AnyElement {
     let p = *cx.global::<Palette>();
     // A screen row is on while its tab is in front.
     let selected = match (row.kind, shell.front) {
@@ -713,17 +737,15 @@ fn render_row(shell: &Shell, ix: usize, row: &Row, cx: &mut Context<Shell>) -> A
     };
     let chevron = row.expandable.then(|| {
         let id = row.id.clone();
+        let chevron = motion::chevron(
+            row.expanded,
+            Recent::serial(shell.turned.as_ref(), motion::QUICK, |k| *k == row.id),
+            p.tx3,
+        );
         div()
             .id(("chevron", ix))
             .flex_none()
-            .child(icon(
-                if row.expanded {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                },
-                p.tx3,
-            ))
+            .child(chevron)
             .clickable(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 window.focus(&this.tree_focus, cx);
@@ -867,7 +889,7 @@ fn render_row(shell: &Shell, ix: usize, row: &Row, cx: &mut Context<Shell>) -> A
         );
         let schemas_label = if shell
             .config(&id)
-            .is_some_and(|c| c.engine == Engine::Oracle)
+            .is_some_and(|c| matches!(c.engine, Engine::Oracle | Engine::Postgres))
         {
             "Schemas"
         } else {
@@ -952,7 +974,7 @@ fn render_row(shell: &Shell, ix: usize, row: &Row, cx: &mut Context<Shell>) -> A
     let (row, shell_entity) = (row.clone(), cx.entity());
     let term = if shell
         .config(&row.id[0])
-        .is_some_and(|c| c.engine == Engine::Oracle)
+        .is_some_and(|c| matches!(c.engine, Engine::Oracle | Engine::Postgres))
     {
         "schema"
     } else {

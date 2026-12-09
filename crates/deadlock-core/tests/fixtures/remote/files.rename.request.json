@@ -1,0 +1,9 @@
+{
+  "id": 55,
+  "method": "files.rename",
+  "params": {
+    "project": "/home/me/shop",
+    "from": "reports/weekly.sql",
+    "to": "drafts/weekly.sql"
+  }
+}

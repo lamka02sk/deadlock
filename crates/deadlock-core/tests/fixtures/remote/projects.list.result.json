@@ -1,0 +1,16 @@
+{
+  "id": 4,
+  "result": {
+    "projects": [
+      {
+        "path": "/home/me/shop",
+        "name": "Shop",
+        "color": "#e5484d"
+      },
+      {
+        "path": "/home/me/notes",
+        "name": "notes"
+      }
+    ]
+  }
+}

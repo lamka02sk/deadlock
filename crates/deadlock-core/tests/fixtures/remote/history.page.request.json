@@ -1,0 +1,13 @@
+{
+  "id": 59,
+  "method": "history.page",
+  "params": {
+    "project": "/home/me/shop",
+    "filter": {
+      "text": "orders",
+      "connection": "shop_dev",
+      "failed": true
+    },
+    "before": 812
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "id": 51,
+  "method": "files.read",
+  "params": {
+    "project": "/home/me/shop",
+    "path": "reports/daily.sql"
+  }
+}

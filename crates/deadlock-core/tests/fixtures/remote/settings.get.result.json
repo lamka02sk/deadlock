@@ -1,0 +1,8 @@
+{
+  "id": 62,
+  "result": {
+    "tx_manual": false,
+    "ask_dangerous": true,
+    "keep_history": true
+  }
+}

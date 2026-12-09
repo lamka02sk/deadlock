@@ -39,6 +39,9 @@ pub enum DriverError {
     OldVerifier(String),
     #[error(transparent)]
     Redis(#[from] redis::RedisError),
+    /// The server's severity, SQLSTATE and message, or the client's error and cause.
+    #[error("{}", crate::postgres::error_text(.0))]
+    Postgres(#[from] tokio_postgres::Error),
     #[error("{0}")]
     Unsupported(&'static str),
     #[error("{0}")]
@@ -102,6 +105,7 @@ impl DriverError {
                     || lost_text(&e.to_string())
             }
             Self::Redis(e) => e.is_io_error() || e.is_connection_dropped(),
+            Self::Postgres(e) => crate::postgres::is_lost(e),
             _ => false,
         }
     }
@@ -144,7 +148,7 @@ pub enum Link {
 pub type Result<T, E = DriverError> = std::result::Result<T, E>;
 
 /// What the engine supports. Toolbar buttons and screens enable from this.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub transactions: bool,
     pub explain: bool,
@@ -213,10 +217,11 @@ impl fmt::Display for Value {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Column {
     pub name: String,
     /// The engine's own type name, e.g. `VARCHAR`, `NUMBER`.
+    #[serde(rename = "type")]
     pub type_name: String,
 }
 
@@ -246,6 +251,9 @@ pub struct ResultStream {
     pub output: Vec<String>,
     pages: mpsc::Receiver<Result<Vec<Row>>>,
     next: Option<oneshot::Receiver<Result<ResultStream>>>,
+    /// What the statement printed while the rows streamed (PostgreSQL notices of a
+    /// function called per row), sent when the rows end.
+    trailing: Option<oneshot::Receiver<Vec<String>>>,
 }
 
 impl ResultStream {
@@ -259,6 +267,7 @@ impl ResultStream {
             output: Vec::new(),
             pages,
             next: None,
+            trailing: None,
         };
         (tx, stream)
     }
@@ -284,6 +293,23 @@ impl ResultStream {
         let (tx, rx) = oneshot::channel();
         self.next = Some(rx);
         (tx, self)
+    }
+
+    /// A stream whose producer sends, when the rows end, what was printed meanwhile.
+    pub(crate) fn with_trailing(mut self) -> (oneshot::Sender<Vec<String>>, Self) {
+        let (tx, rx) = oneshot::channel();
+        self.trailing = Some(rx);
+        (tx, self)
+    }
+
+    /// What the statement printed while its rows streamed, for Messages after
+    /// [`Self::output`]. Call once [`Self::next_page`] has returned the last page;
+    /// empty for engines that print nothing then, or when the rows failed.
+    pub async fn trailing_output(&mut self) -> Vec<String> {
+        match self.trailing.take() {
+            Some(rx) => rx.await.unwrap_or_default(),
+            None => Vec::new(),
+        }
     }
 
     /// The statement's next result set (MySQL procedures and multi-statement text send
@@ -312,7 +338,7 @@ impl ResultStream {
 }
 
 /// A node of the sidebar tree, by its path from the connection down.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectPath(pub Vec<String>);
 
 /// What a tree node is. Decides its icon, indent and whether it opens.
@@ -406,6 +432,12 @@ pub trait Driver: Send + Sync {
 
     /// What `text` does. SQL engines read it from its keywords; Redis asks the server.
     fn classify<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<Statement>>;
+
+    /// How the session reads quotes, for splitting text as it will: known on read-only
+    /// MySQL / MariaDB sessions, the default elsewhere.
+    fn lexing(&self) -> crate::split::Lexing {
+        crate::split::Lexing::default()
+    }
 
     /// Auto (`true`): each statement commits. Manual: the session holds a transaction
     /// until [`Driver::end_transaction`]. Engines without transactions refuse.
@@ -629,8 +661,14 @@ pub trait Driver: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    /// The schema the session resolves unqualified names in now, where the server
+    /// decides it (PostgreSQL's `current_schema()`); `None` elsewhere.
+    fn current_schema(&self) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// The server's id of this connection's session (MySQL `CONNECTION_ID()`, Oracle
-    /// SID), where the engine has one.
+    /// SID, PostgreSQL backend PID), where the engine has one.
     fn session_id(&self) -> Option<u64> {
         None
     }
@@ -650,7 +688,21 @@ pub trait Driver: Send + Sync {
 /// Fails when the SSH server or the database cannot be reached or refuses the
 /// sign-in; the text says which hop failed.
 pub async fn connect(config: &ConnectionConfig, password: &str) -> Result<Arc<dyn Driver>> {
-    let driver = dial(config, password).await?;
+    connect_with(config, password, None).await
+}
+
+/// [`connect`], opening the tunnel with `ssh_secret` when given instead of the remembered
+/// secret, so a secret can be checked before it is remembered. Reconnects use the
+/// remembered one.
+///
+/// # Errors
+/// As [`connect`].
+pub async fn connect_with(
+    config: &ConnectionConfig,
+    password: &str,
+    ssh_secret: Option<&str>,
+) -> Result<Arc<dyn Driver>> {
+    let driver = dial(config, password, ssh_secret).await?;
     // Redis heals in its connection manager.
     if config.engine == Engine::Redis {
         return Ok(driver);
@@ -662,21 +714,35 @@ pub async fn connect(config: &ConnectionConfig, password: &str) -> Result<Arc<dy
     )))
 }
 
-/// One connection, without healing: the first one, and each reconnect.
-pub(crate) async fn dial(config: &ConnectionConfig, password: &str) -> Result<Arc<dyn Driver>> {
+/// One connection, without healing: the first one, and each reconnect. `ssh_secret`:
+/// the tunnel's secret, else the remembered one.
+pub(crate) async fn dial(
+    config: &ConnectionConfig,
+    password: &str,
+    ssh_secret: Option<&str>,
+) -> Result<Arc<dyn Driver>> {
     if !config.ssh_tunnel {
         return open(config, password, None).await;
     }
+    let secret = match ssh_secret {
+        Some(s) => s.to_owned(),
+        None => crate::ssh::secret(&config.ssh).unwrap_or_default(),
+    };
     let tunnel = crate::ssh::open(
         &config.ssh,
-        &crate::ssh::secret(&config.ssh).unwrap_or_default(),
+        &secret,
         &config.host,
         config.port,
         crate::ssh::KnownHosts::default(),
     )
     .await?;
     let local = ConnectionConfig {
-        host: "127.0.0.1".into(),
+        // MySQL, MariaDB and PostgreSQL dial the tunnel themselves and keep the host's
+        // name for Verify certificate.
+        host: match config.engine {
+            Engine::Mysql | Engine::Mariadb | Engine::Postgres => config.host.clone(),
+            Engine::Oracle | Engine::Redis => "127.0.0.1".into(),
+        },
         port: tunnel.local.port(),
         ..config.clone()
     };
@@ -693,9 +759,10 @@ async fn open(
     password: &str,
     tunnel: Option<crate::ssh::Tunnel>,
 ) -> Result<Arc<dyn Driver>> {
+    let via = tunnel.as_ref().map(|t| t.local.ip());
     Ok(match config.engine {
         Engine::Mysql | Engine::Mariadb => {
-            let mut d = crate::mysql::connect(config, password).await?;
+            let mut d = crate::mysql::connect(config, password, via).await?;
             d.tunnel = tunnel;
             Arc::new(d)
         }
@@ -709,13 +776,37 @@ async fn open(
             d.tunnel = tunnel;
             Arc::new(d)
         }
+        Engine::Postgres => {
+            let mut d = crate::postgres::connect(config, password, via).await?;
+            d.tunnel = tunnel;
+            Arc::new(d)
+        }
     })
 }
 
 /// The core's tokio runtime. The UI hands it futures and awaits the answers on its
-/// own executor.
+/// own executor. Always `Some` until dropped.
 #[derive(Debug)]
-pub struct Runtime(tokio::runtime::Runtime);
+pub struct Runtime(Option<tokio::runtime::Runtime>);
+
+/// How long dropping the runtime waits for the work still running on it.
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+impl Drop for Runtime {
+    /// Waits at most [`SHUTDOWN_WAIT`]: a plain tokio drop waits for every blocking
+    /// call to return, so quitting during an Oracle statement waited for the statement.
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_timeout(SHUTDOWN_WAIT);
+        }
+    }
+}
+
+impl Runtime {
+    fn rt(&self) -> &tokio::runtime::Runtime {
+        self.0.as_ref().expect("taken only on drop")
+    }
+}
 
 impl Runtime {
     /// # Errors
@@ -726,7 +817,7 @@ impl Runtime {
             .thread_name("deadlock-db")
             .enable_all()
             .build()
-            .map(Self)
+            .map(|rt| Self(Some(rt)))
     }
 
     /// Runs `future` on the runtime. The receiver works on any executor; it fails
@@ -737,7 +828,7 @@ impl Runtime {
         F::Output: Send,
     {
         let (tx, rx) = oneshot::channel();
-        self.0.spawn(async move {
+        self.rt().spawn(async move {
             let _ = tx.send(future.await);
         });
         rx
@@ -749,7 +840,7 @@ impl Runtime {
         f: impl FnOnce() -> T + Send + 'static,
     ) -> oneshot::Receiver<T> {
         let (tx, rx) = oneshot::channel();
-        self.0.spawn_blocking(move || {
+        self.rt().spawn_blocking(move || {
             let _ = tx.send(f());
         });
         rx
@@ -757,13 +848,22 @@ impl Runtime {
 
     /// Blocks the calling thread on `future`. For tests and examples, never the UI thread.
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        self.0.block_on(future)
+        self.rt().block_on(future)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_the_runtime_does_not_wait_for_blocking_calls() {
+        let rt = Runtime::new().unwrap();
+        let _rx = rt.spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(10)));
+        let t0 = std::time::Instant::now();
+        drop(rt);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+    }
 
     #[test]
     fn values_display_like_the_grid() {

@@ -3,6 +3,8 @@
 //!
 //! - MySQL and MariaDB `EXPLAIN FORMAT=JSON`, and MariaDB `ANALYZE FORMAT=JSON`: [`json`].
 //! - MySQL `EXPLAIN ANALYZE` (the tree format): [`mysql_tree`].
+//! - Oracle plan rows: [`oracle`].
+//! - PostgreSQL `EXPLAIN (FORMAT JSON)`, measured with `ANALYZE`: [`postgres`].
 //!
 //! Every value is optional: a step carries only what the server reported. Keys and
 //! steps the parsers do not know become generic steps or facts, never errors.
@@ -1031,6 +1033,153 @@ fn oracle_step(o: &Map<String, Json>, measured: bool) -> PlanNode {
 }
 
 // ---------------------------------------------------------------------------
+// PostgreSQL `EXPLAIN (FORMAT JSON)`, with `ANALYZE` when measured.
+
+/// Keys of a PostgreSQL plan node that the step's own fields take.
+const PG_CONSUMED: &[&str] = &[
+    "Node Type",
+    "Plans",
+    "Relation Name",
+    "Alias",
+    "Index Name",
+    "Plan Rows",
+    "Total Cost",
+    "Actual Rows",
+    "Actual Loops",
+    "Actual Total Time",
+    "Actual Startup Time",
+    "Join Type",
+    "Strategy",
+    "Operation",
+];
+
+/// Parses PostgreSQL's JSON plan: `[{"Plan": {...}, "Planning Time": …,
+/// "Execution Time": …}]`. Times are per loop: a step's inclusive time is its
+/// `Actual Total Time` × `Actual Loops`.
+///
+/// # Errors
+/// The text is not JSON, or holds no plan.
+pub fn postgres(raw: &str, measured: bool) -> Result<Plan, String> {
+    let root: Json =
+        serde_json::from_str(raw).map_err(|e| format!("the server's plan is not JSON: {e}"))?;
+    let top = root
+        .get(0)
+        .and_then(|r| r.get("Plan").map(|p| (r, p)))
+        .ok_or("the server returned no plan")?;
+    let (outer, plan) = top;
+    let Json::Object(o) = plan else {
+        return Err("the server returned no plan".into());
+    };
+    let step = pg_step(o, measured);
+    let rows_returned = step
+        .actual_rows
+        .map(|r| r * step.loops.unwrap_or(1.))
+        .filter(|_| measured);
+    Ok(Plan {
+        cost: step.cost,
+        steps: vec![step],
+        measured,
+        planning_ms: outer.get("Planning Time").and_then(number),
+        execution_ms: outer.get("Execution Time").and_then(number),
+        rows_returned,
+        raw: raw.to_owned(),
+        ..Plan::default()
+    }
+    .finish())
+}
+
+fn pg_step(o: &Map<String, Json>, measured: bool) -> PlanNode {
+    let text = |k: &str| o.get(k).and_then(Json::as_str).map(str::to_owned);
+    let node = text("Node Type").unwrap_or_default();
+    let index = text("Index Name");
+    let relation = text("Relation Name")
+        .or_else(|| text("CTE Name"))
+        .or_else(|| text("Function Name"));
+    let range = o.get("Index Cond").and_then(Json::as_str).is_some_and(|c| {
+        [" < ", " > ", " <= ", " >= ", " ~~ "]
+            .iter()
+            .any(|x| c.contains(x))
+    });
+    let op = match node.as_str() {
+        "Seq Scan" | "Parallel Seq Scan" | "Values Scan" | "Function Scan" | "Foreign Scan"
+        | "Sample Scan" | "Tid Scan" => Op::FullScan,
+        "Index Scan" | "Index Only Scan" | "Bitmap Index Scan" if range => Op::RangeScan,
+        "Index Scan" | "Index Only Scan" | "Bitmap Index Scan" if o.contains_key("Index Cond") => {
+            Op::Lookup
+        }
+        "Index Scan" | "Index Only Scan" | "Bitmap Index Scan" => Op::IndexScan,
+        "Bitmap Heap Scan" => Op::Lookup,
+        "Nested Loop" | "Hash Join" | "Merge Join" => Op::Join,
+        "Sort" | "Incremental Sort" => Op::Sort,
+        "Aggregate" | "Group" | "Unique" => Op::Group,
+        "Limit" => Op::Limit,
+        "Hash" | "Materialize" | "Memoize" | "CTE Scan" | "Subquery Scan" | "WorkTable Scan" => {
+            Op::Materialize
+        }
+        "Append" | "Merge Append" | "SetOp" | "Recursive Union" => Op::Union,
+        "WindowAgg" => Op::Window,
+        "Result" | "ProjectSet" => Op::Const,
+        "ModifyTable" => Op::Write,
+        _ => Op::Other,
+    };
+    let title = match (text("Join Type"), text("Strategy"), text("Operation")) {
+        (Some(j), _, _) if op == Op::Join => format!("{node} {}", j.to_ascii_lowercase()),
+        (_, Some(s), _) if node == "Aggregate" && s != "Plain" => format!("{s} aggregate"),
+        (_, _, Some(w)) if op == Op::Write => w,
+        _ => node.clone(),
+    };
+    let alias = text("Alias").filter(|a| Some(a) != relation.as_ref());
+    let detail = match (&index, &relation) {
+        (Some(i), Some(r)) => format!("using {i} on {r}"),
+        (Some(i), None) => format!("using {i}"),
+        (None, Some(r)) => match &alias {
+            Some(a) => format!("on {r} {a}"),
+            None => format!("on {r}"),
+        },
+        (None, None) => String::new(),
+    };
+    let num = |k: &str| o.get(k).and_then(number);
+    let loops = num("Actual Loops").filter(|_| measured);
+    let mut facts = Vec::new();
+    for (k, v) in o {
+        if PG_CONSUMED.contains(&k.as_str()) || v.is_null() || v.is_object() {
+            continue;
+        }
+        let value = match v {
+            Json::Array(a) => a.iter().map(scalar).collect::<Vec<_>>().join(", "),
+            v => scalar(v),
+        };
+        facts.push((k.clone(), value));
+    }
+    PlanNode {
+        op,
+        title,
+        detail,
+        table: text("Alias").or(relation),
+        index,
+        estimated_rows: num("Plan Rows"),
+        cost: num("Total Cost"),
+        actual_rows: num("Actual Rows").filter(|_| measured),
+        loops,
+        total_ms: num("Actual Total Time")
+            .filter(|_| measured)
+            .map(|t| t * loops.unwrap_or(1.)),
+        own_ms: None,
+        facts,
+        children: o
+            .get("Plans")
+            .and_then(Json::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Json::as_object)
+                    .map(|c| pg_step(c, measured))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Finding a table in the statement.
 
 /// Where a table is named in a statement, and which table it is.
@@ -1396,5 +1545,55 @@ mod tests {
         assert_eq!(millis(1250.), "1.2 s");
         assert_eq!(millis(0.), "0 ms");
         assert_eq!(decimal(412.123), "412.12");
+    }
+
+    #[test]
+    fn postgres_plans_nest_with_inclusive_times() {
+        let raw = r#"[{"Plan": {"Node Type": "Hash Join", "Join Type": "Inner",
+          "Total Cost": 50.5, "Plan Rows": 100, "Actual Total Time": 4.0,
+          "Actual Rows": 90, "Actual Loops": 1, "Hash Cond": "(o.cid = c.id)",
+          "Plans": [
+            {"Node Type": "Seq Scan", "Relation Name": "orders", "Alias": "o",
+             "Total Cost": 20, "Plan Rows": 1000, "Actual Total Time": 1.0,
+             "Actual Rows": 1000, "Actual Loops": 1, "Filter": "(total > 0)"},
+            {"Node Type": "Hash", "Total Cost": 10, "Plan Rows": 10,
+             "Actual Total Time": 0.5, "Actual Rows": 10, "Actual Loops": 1,
+             "Plans": [{"Node Type": "Index Scan", "Index Name": "customers_pkey",
+               "Relation Name": "customers", "Alias": "customers",
+               "Index Cond": "(id = 3)", "Total Cost": 8, "Plan Rows": 1,
+               "Actual Total Time": 0.1, "Actual Rows": 1, "Actual Loops": 2}]}
+          ]},
+          "Planning Time": 0.2, "Execution Time": 4.5}]"#;
+        let p = postgres(raw, true).unwrap();
+        assert_eq!(p.execution_ms, Some(4.5));
+        assert_eq!(p.planning_ms, Some(0.2));
+        assert_eq!(p.rows_returned, Some(90.));
+        let w = p.walk();
+        assert_eq!(w.len(), 4);
+        assert_eq!(w[0].1.op, Op::Join);
+        assert_eq!(w[0].1.title, "Hash Join inner");
+        assert_eq!(w[0].1.own_ms, Some(2.5));
+        assert_eq!(w[1].1.op, Op::FullScan);
+        assert_eq!(w[1].1.label(), "Seq Scan on orders o");
+        assert!(
+            w[1].1
+                .facts
+                .iter()
+                .any(|(k, v)| k == "Filter" && v == "(total > 0)")
+        );
+        assert_eq!(w[3].1.op, Op::Lookup);
+        assert_eq!(w[3].1.total_ms, Some(0.2));
+        assert_eq!(
+            w[3].1.label(),
+            "Index Scan using customers_pkey on customers"
+        );
+        let e = postgres(
+            r#"[{"Plan": {"Node Type": "Seq Scan", "Relation Name": "t",
+            "Total Cost": 1, "Plan Rows": 5}}]"#,
+            false,
+        )
+        .unwrap();
+        assert!(!e.measured && e.steps[0].actual_rows.is_none());
+        assert!(postgres("[]", false).is_err());
     }
 }

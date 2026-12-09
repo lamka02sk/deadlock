@@ -37,6 +37,27 @@ cargo test -p deadlock-core --test redis -- --ignored --test-threads 1
 docker compose down
 ```
 
+One engine at a time: start its service and filter by name, for example
+`docker compose up -d --wait postgres postgres-tls ssh` then
+`cargo test -p deadlock-core --test engines -- --ignored postgres` (`postgres-tls`
+serves the Encryption tests, `ssh` the tunnel ones).
+
+The `postgres-tls` certificate in `crates/deadlock-core/tests/fixtures/tls` is signed by
+a test CA whose key was thrown away. To make new ones (valid 100 years, for `localhost`
+only), in that folder:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key \
+  -out ca.crt -days 36500 -subj "/CN=Deadlock test CA (test only)" \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout server.key \
+  -out server.csr -subj "/CN=localhost"
+printf 'subjectAltName=DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' > ext.cnf
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt \
+  -days 36500 -extfile ext.cnf
+rm ca.key ca.srl server.csr ext.cnf && chmod 644 server.key
+```
+
 The Oracle tests use the Thin driver. Run them on the Thick driver (needs Oracle Instant
 Client) with `DEADLOCK_TEST_ORACLE=thick`. Say in the pull request which engines you
 tested; CI does not run the ignored tests.

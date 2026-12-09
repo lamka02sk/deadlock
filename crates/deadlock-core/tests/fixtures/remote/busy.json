@@ -1,0 +1,7 @@
+{
+  "id": 42,
+  "error": {
+    "code": "busy",
+    "message": "the session is running statements"
+  }
+}

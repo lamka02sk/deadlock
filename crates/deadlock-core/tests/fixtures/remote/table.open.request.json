@@ -1,0 +1,11 @@
+{
+  "id": 13,
+  "method": "table.open",
+  "params": {
+    "session": 2,
+    "schema": "shop",
+    "table": "orders",
+    "filter": "status = 'open'",
+    "order": "created desc"
+  }
+}

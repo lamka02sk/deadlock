@@ -6,6 +6,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::cache::CacheError;
 use crate::connection::Engine;
 use crate::split::tokens;
@@ -14,7 +16,8 @@ use crate::split::tokens;
 pub const KEEP: usize = 10_000;
 
 /// How a statement ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// Rows returned; `more` when the result had more than were read.
     Rows { count: u64, more: bool },
@@ -28,8 +31,8 @@ pub enum Outcome {
     },
 }
 
-/// One statement as run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One statement as run; the phone's History screen gets it as is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub id: i64,
     /// Unix time in seconds.
@@ -41,14 +44,18 @@ pub struct Entry {
     pub outcome: Outcome,
 }
 
-/// What the History panel lists.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What the History panel lists; the phone sends it as is, any field left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Filter {
     /// Part of the statement text, any case.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub text: String,
     /// Only this connection's statements.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
     /// Only statements that failed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
 }
 
@@ -218,8 +225,24 @@ impl History {
 }
 
 /// The error code at the start of a server error: MySQL / MariaDB `ERROR 1142 (42000)`
-/// as `Error 1142`, Oracle `ORA-00942`, Redis' error kind (`WRONGTYPE`).
+/// as `Error 1142`, Oracle `ORA-00942`, PostgreSQL's SQLSTATE (`42P01`), Redis' error
+/// kind (`WRONGTYPE`).
 pub fn error_code(message: &str) -> Option<String> {
+    // PostgreSQL: `ERROR 42P01: …`, `FATAL 28P01: …`, the SQLSTATE.
+    for severity in ["ERROR ", "FATAL ", "PANIC "] {
+        if let Some(code) = message
+            .strip_prefix(severity)
+            .and_then(|r| r.get(..6))
+            .filter(|c| {
+                c.ends_with(':')
+                    && c[..5]
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
+        {
+            return Some(code[..5].to_owned());
+        }
+    }
     if let Some(at) = message.find("ERROR ") {
         let digits: String = message[at + 6..]
             .chars()
@@ -275,7 +298,9 @@ pub fn mask(text: &str, engine: Engine) -> Cow<'_, str> {
             secret.push(toks[3].clone());
         }
     } else {
-        let user = (is(0, "create") || is(0, "alter")) && is(1, "user");
+        // PostgreSQL: `CREATE ROLE r [WITH] [ENCRYPTED] PASSWORD '…'`.
+        let user = (is(0, "create") || is(0, "alter"))
+            && (is(1, "user") || engine == Engine::Postgres && (is(1, "role") || is(1, "group")));
         let set_password = is(0, "set") && is(1, "password");
         let identified = (0..toks.len()).any(|i| is(i, "identified"));
         if !(user || set_password || identified || is(0, "grant")) {
@@ -289,6 +314,8 @@ pub fn mask(text: &str, engine: Engine) -> Cow<'_, str> {
                 Some(i + 2)
             } else if is(i, "replace")
                 || (is(i, "as") || is(i, "using")) && quoted(i + 1)
+                // PostgreSQL: `PASSWORD '…'`.
+                || engine == Engine::Postgres && is(i, "password") && quoted(i + 1)
                 || set_password && word(i) == Some("=") && !is(i + 1, "password")
             {
                 Some(i + 1)
@@ -370,6 +397,16 @@ mod tests {
             my("SELECT * FROM t ORDER BY a"),
             "SELECT * FROM t ORDER BY a"
         );
+        let pg = |t| mask(t, Engine::Postgres).into_owned();
+        assert_eq!(
+            pg("CREATE ROLE app WITH LOGIN PASSWORD 'p;w'"),
+            "CREATE ROLE app WITH LOGIN PASSWORD '***'"
+        );
+        assert_eq!(
+            pg("alter user app encrypted password 'x' valid until 'infinity'"),
+            "alter user app encrypted password '***' valid until 'infinity'"
+        );
+        assert_eq!(pg("SELECT 'password'"), "SELECT 'password'");
         let ora = |t| mask(t, Engine::Oracle).into_owned();
         assert_eq!(
             ora("ALTER USER app IDENTIFIED BY \"N3w pw\" REPLACE old1"),
@@ -413,6 +450,14 @@ mod tests {
             Some("WRONGTYPE")
         );
         assert_eq!(error_code("the query task stopped"), None);
+        assert_eq!(
+            error_code("ERROR 42P01: relation \"x\" does not exist").as_deref(),
+            Some("42P01")
+        );
+        assert_eq!(
+            error_code("FATAL 28P01: password authentication failed").as_deref(),
+            Some("28P01")
+        );
     }
 
     fn entry(conn: &str, statement: &str, outcome: Outcome) -> Entry {

@@ -1,0 +1,80 @@
+{
+  "id": 88,
+  "result": {
+    "outcome": {
+      "steps": [
+        {
+          "kind": "swap",
+          "description": "Drop and create the procedure",
+          "status": "failed",
+          "elapsed": {
+            "secs": 0,
+            "nanos": 12000000
+          },
+          "error": {
+            "code": "1064 (42000)",
+            "message": "You have an error in your SQL syntax",
+            "line": 3,
+            "position": null,
+            "body_line": 2,
+            "part": "",
+            "warning": false
+          }
+        },
+        {
+          "kind": "restore",
+          "description": "Restore the original",
+          "status": "failed",
+          "elapsed": {
+            "secs": 0,
+            "nanos": 12000000
+          },
+          "error": {
+            "code": "1064 (42000)",
+            "message": "You have an error in your SQL syntax",
+            "line": 3,
+            "position": null,
+            "body_line": 2,
+            "part": "",
+            "warning": false
+          }
+        }
+      ],
+      "state": {
+        "kind": "missing",
+        "backup": "CREATE PROCEDURE `shop`.`close_order`() BEGIN END;\n",
+        "path": "/home/me/shop/.deadlock/backups/local-shop-procedure-close_order-20261127-101500.sql"
+      },
+      "notices": [],
+      "errors": [
+        {
+          "code": "1064 (42000)",
+          "message": "You have an error in your SQL syntax",
+          "line": 3,
+          "position": null,
+          "body_line": 2,
+          "part": "",
+          "warning": false
+        },
+        {
+          "code": "1064 (42000)",
+          "message": "You have an error in your SQL syntax",
+          "line": 3,
+          "position": null,
+          "body_line": 2,
+          "part": "",
+          "warning": false
+        }
+      ],
+      "refresh": [
+        [
+          "shop"
+        ]
+      ]
+    },
+    "tx": {
+      "manual": false,
+      "open": false
+    }
+  }
+}

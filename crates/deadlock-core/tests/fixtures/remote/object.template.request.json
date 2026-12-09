@@ -1,0 +1,9 @@
+{
+  "id": 86,
+  "method": "object.template",
+  "params": {
+    "session": 2,
+    "schema": "shop",
+    "kind": "procedure"
+  }
+}

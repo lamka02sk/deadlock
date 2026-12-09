@@ -1,0 +1,8 @@
+{
+  "id": 36,
+  "method": "tx.mode",
+  "params": {
+    "session": 2,
+    "manual": false
+  }
+}

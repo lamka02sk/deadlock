@@ -11,6 +11,7 @@ mod history;
 mod import;
 mod keys;
 mod objects;
+mod power;
 mod schema;
 mod sessions;
 mod settings;
@@ -126,6 +127,8 @@ enum CloseThen {
     Switch(PathBuf),
     /// Deletes the project's Deadlock data, then closes.
     Delete,
+    /// Opens the project again in a new window, then closes this one.
+    Reopen,
 }
 
 /// What the main area shows.
@@ -187,6 +190,11 @@ pub struct Shell {
     /// Sessions waiting on a lock, per connection, from the periodic check.
     waiting: HashMap<String, usize>,
     _watch: Task<()>,
+    /// The system saves power, as last read.
+    low_power: bool,
+    /// This window opened without the power saver's frame limit.
+    full_speed: bool,
+    _power: Task<()>,
     front: Front,
     /// The last `Untitled-<n>` number given out.
     untitled: usize,
@@ -196,6 +204,13 @@ pub struct Shell {
     tree: Tree,
     /// The tree as the sidebar draws it, rebuilt on every change.
     rows: Vec<Row>,
+    /// The tree node last expanded or collapsed, for its chevron's turn.
+    turned: Option<crate::motion::Recent<NodeId>>,
+    /// The tree node whose children last appeared, for their fade.
+    revealed: Option<crate::motion::Recent<NodeId>>,
+    /// The page last drawn in the main area, and when it changed, for the switch fade.
+    shown_front: Option<Front>,
+    switched: Option<crate::motion::Recent<()>>,
     /// Matching objects while searching.
     found: usize,
     query_active: bool,
@@ -289,12 +304,19 @@ impl Shell {
             closed: Vec::new(),
             waiting: HashMap::new(),
             _watch: Self::watch_waits(cx),
+            low_power: cx.power_mode() == gpui_kit::PowerMode::LowPower,
+            full_speed: crate::settings::get(cx).full_speed_on_power_saver,
+            _power: Self::watch_power(window, cx),
             front: Front::None,
             untitled: 0,
             may_close: false,
             switcher_open: false,
             tree: Tree::default(),
             rows: Vec::new(),
+            turned: None,
+            revealed: None,
+            shown_front: None,
+            switched: None,
             found: 0,
             query_active: false,
             fresh: HashSet::new(),
@@ -352,6 +374,17 @@ impl Shell {
         let path = match std::mem::replace(&mut self.close_then, CloseThen::Close) {
             CloseThen::Close => return window.remove_window(),
             CloseThen::Delete => return self.finish_delete(cx),
+            CloseThen::Reopen => {
+                // The new window reads the saved state: write it now, as release will.
+                self.flush_consoles(cx);
+                self.save_now(cx);
+                let (old, root) = (self.window, self.project.root().to_path_buf());
+                return cx.defer(move |cx| {
+                    if let Err(e) = crate::app::reopen_project(old, &root, cx) {
+                        eprintln!("deadlock: cannot reopen {}: {e:#}", root.display());
+                    }
+                });
+            }
             CloseThen::Switch(path) => path,
         };
         let handle = self.window;
@@ -399,7 +432,7 @@ impl Shell {
         }
         let what = match self.close_then {
             CloseThen::Switch(_) => "switching projects",
-            CloseThen::Close | CloseThen::Delete => "closing the window",
+            CloseThen::Close | CloseThen::Delete | CloseThen::Reopen => "closing the window",
         };
         let tabs: Vec<_> = self.tabs.iter().map(|(t, _)| t.clone()).collect();
         if tabs.iter().any(|t| t.read(cx).pending_changes(cx) > 0)
@@ -1017,6 +1050,12 @@ impl Render for Shell {
             self.prompt_ssh
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
+        if self.shown_front != Some(self.front) {
+            if self.shown_front.is_some() {
+                crate::motion::Recent::mark(&mut self.switched, ());
+            }
+            self.shown_front = Some(self.front);
+        }
         if std::mem::take(&mut self.focus_tree) {
             window.focus(&self.tree_focus, cx);
         }
@@ -1114,6 +1153,7 @@ impl Render for Shell {
             .flex_col()
             .bg(p.bg)
             .text_color(p.tx)
+            .child(crate::motion::wheel_glide(window, cx))
             .child(toolbar(self, window, cx))
             .child(
                 div().flex_1().min_h_0().child(
@@ -1132,7 +1172,13 @@ impl Render for Shell {
                                 .size(history_width)
                                 .size_range(px(320.)..px(900.))
                                 .fixed()
-                                .children(history),
+                                .children(history.map(|h| {
+                                    crate::motion::fade_in(
+                                        div().size_full().child(h),
+                                        "history-in",
+                                        crate::motion::STANDARD,
+                                    )
+                                })),
                         )
                         .child(
                             resizable_panel()
@@ -1140,7 +1186,13 @@ impl Render for Shell {
                                 .size(files_width)
                                 .size_range(px(200.)..px(480.))
                                 .fixed()
-                                .children(files_panel),
+                                .children(files_panel.map(|f| {
+                                    crate::motion::fade_in(
+                                        div().size_full().child(f),
+                                        "files-in",
+                                        crate::motion::STANDARD,
+                                    )
+                                })),
                         )
                         .on_resize(move |state, _, cx| {
                             let sizes = state.read(cx).sizes().clone();
@@ -1179,105 +1231,117 @@ fn password_prompt(shell: &Shell, prompt: &Prompt, cx: &mut Context<Shell>) -> i
     let config = shell.config(&prompt.id);
     let name = config.map_or(String::new(), |c| c.name.clone());
     let address = config.map(ConnectionConfig::address).unwrap_or_default();
-    div()
-        .id("password-backdrop")
-        .absolute()
-        .inset_0()
-        .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(hsla(0., 0., 0., 0.3))
-        .on_action(cx.listener(|this, _: &input::Escape, _, cx| this.cancel_prompt(cx)))
-        .child(
-            div()
-                .w(px(360.))
-                .p(px(16.))
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .bg(p.bg)
-                .border_1()
-                .border_color(p.line)
-                .rounded(RADIUS)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("Connect to {name}")),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono_font())
-                                .text_size(small_size())
-                                .text_color(p.tx3)
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(address),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child("Password")
-                        .child(
-                            div()
-                                .font_weight(FontWeight::NORMAL)
-                                .child(Styled::h(Input::new(&shell.prompt_input), px(32.))),
-                        ),
-                )
-                .when_some(prompt.ssh, |d, label| {
-                    d.child(
+    crate::motion::scrim(
+        div()
+            .id("password-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0., 0., 0., 0.3))
+            .on_action(cx.listener(|this, _: &input::Escape, _, cx| this.cancel_prompt(cx)))
+            .child(crate::motion::card(
+                div()
+                    .w(px(360.))
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.line)
+                    .rounded(RADIUS)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("Connect to {name}")),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font())
+                                    .text_size(small_size())
+                                    .text_color(p.tx3)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(address),
+                            ),
+                    )
+                    .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(6.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(label)
+                            .child("Password")
                             .child(
                                 div()
                                     .font_weight(FontWeight::NORMAL)
-                                    .child(Styled::h(Input::new(&shell.prompt_ssh), px(32.))),
+                                    .child(Styled::h(Input::new(&shell.prompt_input), px(32.))),
                             ),
                     )
-                })
-                .child(
-                    Checkbox::new("prompt-keychain")
-                        .checked(prompt.keep)
-                        .label("Keep the password in the system keychain")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            if let Some(p) = &mut this.prompt {
-                                p.keep = *checked;
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(px(8.))
-                        .child(
-                            button("prompt-cancel", Kind::Outline, true, "Cancel (Esc)", cx)
-                                .child("Cancel")
-                                .clickable(cx.listener(|this, _, _, cx| this.cancel_prompt(cx))),
+                    .when_some(prompt.ssh, |d, label| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(label)
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::NORMAL)
+                                        .child(Styled::h(Input::new(&shell.prompt_ssh), px(32.))),
+                                ),
                         )
-                        .child(
-                            button("prompt-connect", Kind::Primary, true, "Connect (Enter)", cx)
+                    })
+                    .child(
+                        Checkbox::new("prompt-keychain")
+                            .checked(prompt.keep)
+                            .label("Keep the password in the system keychain")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(p) = &mut this.prompt {
+                                    p.keep = *checked;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                button("prompt-cancel", Kind::Outline, true, "Cancel (Esc)", cx)
+                                    .child("Cancel")
+                                    .clickable(
+                                        cx.listener(|this, _, _, cx| this.cancel_prompt(cx)),
+                                    ),
+                            )
+                            .child(
+                                button(
+                                    "prompt-connect",
+                                    Kind::Primary,
+                                    true,
+                                    "Connect (Enter)",
+                                    cx,
+                                )
                                 .child("Connect")
                                 .clickable(cx.listener(|this, _, _, cx| this.submit_password(cx))),
-                        ),
-                ),
-        )
+                            ),
+                    ),
+                "card-in",
+            )),
+        "scrim-in",
+    )
 }
 
 fn separator(p: &Palette) -> impl IntoElement {
@@ -2161,7 +2225,19 @@ fn main_area(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
         .flex_col()
         .bg(p.bg)
         .child(tabs::tab_strip(shell, cx))
-        .child(div().flex_1().min_h_0().child(body))
+        .child({
+            let page = div().flex_1().min_h_0().child(body);
+            match crate::motion::Recent::serial(
+                shell.switched.as_ref(),
+                crate::motion::QUICK,
+                |_| true,
+            ) {
+                Some(serial) => {
+                    crate::motion::switch_in(page, ("switch", serial)).into_any_element()
+                }
+                None => page.into_any_element(),
+            }
+        })
 }
 
 fn status_bar(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> impl IntoElement {
@@ -2212,15 +2288,21 @@ fn status_bar(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> impl IntoE
             d.child(st().child("Read-only"))
         })
         .when_some(note, |d, (text, warn)| {
-            d.child(st().when(warn, |d| d.text_color(p.warn)).child(text))
+            d.child(crate::motion::fade_in(
+                st().when(warn, |d| d.text_color(p.warn)).child(text),
+                "note-in",
+                crate::motion::STANDARD,
+            ))
         })
         .when(shell.front_tab().is_some_and(|t| t.read(cx).tx_open), |d| {
-            d.child(
+            d.child(crate::motion::fade_in(
                 st().text_color(p.warn)
                     .font_weight(FontWeight::MEDIUM)
                     .child(dot(p.warn))
                     .child("Uncommitted changes"),
-            )
+                "tx-in",
+                crate::motion::STANDARD,
+            ))
         })
         .when_some(
             active
@@ -2247,6 +2329,35 @@ fn status_bar(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> impl IntoE
             },
         )
         .child(div().flex_1())
+        .when_some(
+            power::chip(
+                shell.low_power,
+                shell.full_speed,
+                crate::settings::get(cx).full_speed_on_power_saver,
+            ),
+            |d, chip| {
+                d.child(
+                    st().id("power-saver")
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(p.hover))
+                        .child(chip.text)
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(power::TIP).build(window, cx)
+                        })
+                        .clickable(cx.listener(|this, _, _, cx| this.toggle_full_speed(cx))),
+                )
+                .when(chip.reopen, |d| {
+                    d.child(
+                        st().id("power-saver-reopen")
+                            .rounded(px(4.))
+                            .text_color(p.link)
+                            .hover(|s| s.bg(p.hover))
+                            .child("Reopen window to apply")
+                            .clickable(cx.listener(|this, _, window, cx| this.reopen(window, cx))),
+                    )
+                })
+            },
+        )
         .when_some(shell.front_tab(), |d, tab| {
             let t = tab.read(cx);
             if t.table.is_some() {

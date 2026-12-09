@@ -8,7 +8,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use deadlock_core::classify::{Kind as StatementKind, Statement};
+use deadlock_core::classify::Kind as StatementKind;
+use deadlock_core::confirm::{Concerns, concerns, excerpt};
 use deadlock_core::connection::{ConnectionConfig, Engine, Environment};
 use deadlock_core::driver::{Driver, ResultStream, Runtime, connect, page_size};
 use deadlock_core::history::{self, Outcome};
@@ -110,6 +111,8 @@ pub enum TabEvent {
     Changed,
     /// A reference link: open that table of the same connection, on its Structure view.
     OpenTable(deadlock_core::edit::TableRef),
+    /// Edit view: open that object of the same connection in the object editor.
+    EditObject(deadlock_core::objects::ObjectRef),
     /// An ALTER changed a table in this database: the sidebar reloads it.
     SchemaChanged(String),
     /// The Add foreign key form wants this schema's tables: answer with
@@ -764,6 +767,7 @@ impl QueryTab {
             if driver.capabilities().transactions {
                 driver.set_auto_commit(auto).await?;
             }
+            let picked = restore.is_some();
             let restored = match restore {
                 Some(sql) => match driver.execute(&sql).await {
                     Ok(s) => s.collect().await.err().map(|e| (sql, e.to_string())),
@@ -771,18 +775,27 @@ impl QueryTab {
                 },
                 None => None,
             };
-            Ok::<_, deadlock_core::driver::DriverError>((driver, restored))
+            // Where the server decides the schema (PostgreSQL's search_path), the
+            // session's real one.
+            let current = if picked && restored.is_none() {
+                None
+            } else {
+                driver.current_schema().await.ok().flatten()
+            };
+            Ok::<_, deadlock_core::driver::DriverError>((driver, restored, current))
         });
         cx.spawn(async move |this, cx| {
             let result = rx.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(Ok((driver, restored))) => {
+                    Ok(Ok((driver, restored, current))) => {
                         this.session = Session::Ready(driver);
                         // The session stayed on the default schema.
                         let default = this.connection.as_ref().and_then(default_schema);
                         if restored.is_some() {
-                            this.set_schema(default, cx);
+                            this.set_schema(current.or(default), cx);
+                        } else if current.is_some() && this.has_schema() {
+                            this.set_schema(current, cx);
                         }
                         if let Some(work) = this.pending.take() {
                             this.start_pending(work, cx);
@@ -1252,6 +1265,12 @@ impl QueryTab {
         self.grid_subs
             .push(cx.subscribe(&table, |_, _, _: &GridEvent, cx| cx.notify()));
         self.grid_subs.push(
+            cx.subscribe(&table, |this, _, e: &crate::results::Printed, cx| {
+                this.note("(rows loaded later)", e.0.join("\n"), false);
+                cx.notify();
+            }),
+        );
+        self.grid_subs.push(
             cx.subscribe(&table, |this, table, _: &crate::results::Ended, cx| {
                 if let Some(next) = table.update(cx, |t, _| t.delegate_mut().close()) {
                     this.follow_later(next, cx);
@@ -1314,31 +1333,16 @@ impl QueryTab {
         cx.notify();
     }
 
-    /// Formats the selection, or the whole buffer, with `sqlformat`.
+    /// Formats the selection, or the whole buffer, as the settings say.
     pub fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use deadlock_core::settings::{Indent, KeywordCase};
-        let s = crate::settings::get(cx);
-        let options = sqlformat::FormatOptions {
-            indent: match s.indent {
-                Indent::Two => sqlformat::Indent::Spaces(2),
-                Indent::Four => sqlformat::Indent::Spaces(4),
-                Indent::Tab => sqlformat::Indent::Tabs,
-            },
-            uppercase: match s.keyword_case {
-                KeywordCase::Lower => Some(false),
-                KeywordCase::Upper => Some(true),
-                KeywordCase::Keep => None,
-            },
-            ..sqlformat::FormatOptions::default()
-        };
-        let params = sqlformat::QueryParams::None;
+        let s = crate::settings::get(cx).clone();
         self.editor.update(cx, |e, cx| {
             let sel = e.selected_range();
             if sel.is_empty() {
-                let text = sqlformat::format(&e.value(), &params, &options);
+                let text = deadlock_core::format::sql(&e.value(), &s);
                 e.replace_all(text, window, cx);
             } else {
-                let text = sqlformat::format(&e.value()[sel], &params, &options);
+                let text = deadlock_core::format::sql(&e.value()[sel], &s);
                 e.replace(text, window, cx);
             }
         });
@@ -1681,9 +1685,16 @@ async fn follow(
         let source = source.take();
         let rx = rt.spawn(async move {
             let page = stream.next_page().await;
-            (stream, page)
+            // The last page: what was printed while the rows streamed has arrived.
+            let last = !matches!(&page, Some(Ok(rows)) if rows.len() >= page_size());
+            let printed = if last {
+                stream.trailing_output().await
+            } else {
+                Vec::new()
+            };
+            (stream, page, printed)
         });
-        let Ok((mut s, page)) = rx.await else {
+        let Ok((mut s, page, printed)) = rx.await else {
             return Err("the query task stopped".into());
         };
         let rows = match page {
@@ -1710,6 +1721,7 @@ async fn follow(
                 more: !complete,
             });
             let columns = std::mem::take(&mut s.columns);
+            let head_output = std::mem::take(&mut s.output);
             let open = (!complete).then_some(s);
             let mut grid = Grid::new(columns, rows, open, Arc::clone(rt), took);
             grid.source = source;
@@ -1724,18 +1736,27 @@ async fn follow(
                 .and_then(Result::ok)
                 .ok_or("the tab was closed")?;
             if !complete && keep_open {
-                let summary = table.update(cx, |t, _| {
+                let mut summary = table.update(cx, |t, _| {
                     t.delegate_mut().set_next(next);
                     t.delegate().summary()
                 });
+                for line in &head_output {
+                    summary.push('\n');
+                    summary.push_str(line);
+                }
                 parts.push(summary);
                 return Ok((parts, first.unwrap_or(Outcome::Affected(0))));
             }
-            parts.push(table.update(cx, |t, cx| {
+            let mut part = table.update(cx, |t, cx| {
                 t.delegate_mut().close();
                 t.refresh(cx);
                 t.delegate().summary()
-            }));
+            });
+            for line in head_output.iter().chain(&printed) {
+                part.push('\n');
+                part.push_str(line);
+            }
+            parts.push(part);
         }
         let Some(next) = next else {
             return Ok((parts, first.unwrap_or(Outcome::Affected(0))));
@@ -1876,91 +1897,12 @@ async fn measure_ok(
     confirm(this, cx, rt, driver, vec![text.to_owned()], Some(forced)).await
 }
 
-/// Why a run needs confirming, as the prompt's detail; `None` when it runs straight
-/// away. Writes on a read-only connection are left out: the driver refuses them.
-fn concerns(
-    texts: &[String],
-    statements: &[Statement],
-    production: bool,
-    read_only: bool,
-    tx_open: bool,
-    manual: bool,
-    ask_danger: bool,
-) -> Option<Concerns> {
-    let mut found = Concerns::default();
-    let add = |found: &mut Concerns, line: String, shown: &String| {
-        if !found.text.split("\n\n").any(|l| l == line) {
-            if !found.text.is_empty() {
-                found.text.push_str("\n\n");
-            }
-            found.text.push_str(&line);
-        }
-        if !found.statements.contains(shown) {
-            found.statements.push(shown.clone());
-        }
-    };
-    // In Manual mode a write earlier in the run opens a transaction too.
-    let mut open = tx_open;
-    for (text, s) in texts.iter().zip(statements) {
-        if read_only && s.changes() {
-            continue;
-        }
-        let shown = excerpt(text);
-        if let Some(d) = s.danger.filter(|_| ask_danger) {
-            found.danger = true;
-            add(&mut found, format!("{d}."), &shown);
-        } else if production && s.changes() {
-            let what = if s.kind == StatementKind::Ddl {
-                "the schema"
-            } else {
-                "data"
-            };
-            add(
-                &mut found,
-                format!("Changes {what} on a production connection."),
-                &shown,
-            );
-        }
-        if open && s.implicit_commit {
-            add(
-                &mut found,
-                format!(
-                    "{} commits the open transaction first: its changes become permanent and \
-                     can no longer be rolled back.",
-                    s.verb
-                ),
-                &shown,
-            );
-            open = false;
-        }
-        open |= manual && s.kind == StatementKind::Write;
-    }
-    (!found.text.is_empty()).then_some(found)
-}
-
-/// What a run asks about: the concerns, the statements they are about, and whether
-/// one of them is dangerous (the dialog's action turns red and Enter does not run it).
-#[derive(Debug, Default)]
-struct Concerns {
-    text: String,
-    statements: Vec<String>,
-    danger: bool,
-}
-
 /// The editor's indent for the Indent setting.
 fn tab_size(indent: deadlock_core::settings::Indent) -> gpui_kit::component::input::TabSize {
     use deadlock_core::settings::Indent;
     gpui_kit::component::input::TabSize {
         tab_size: if indent == Indent::Four { 4 } else { 2 },
         hard_tabs: indent == Indent::Tab,
-    }
-}
-
-/// A statement as a prompt shows it: up to 400 characters.
-fn excerpt(text: &str) -> String {
-    match text.char_indices().nth(400) {
-        Some((i, _)) => format!("{}…", &text[..i]),
-        None => text.to_owned(),
     }
 }
 
@@ -2357,107 +2299,6 @@ fn messages(list: &[Message], p: &Palette) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn ask(
-        texts: &[&str],
-        production: bool,
-        read_only: bool,
-        tx_open: bool,
-        manual: bool,
-    ) -> Option<String> {
-        let texts: Vec<String> = texts.iter().map(|t| (*t).to_owned()).collect();
-        let statements: Vec<_> = texts
-            .iter()
-            .map(|t| deadlock_core::classify::classify(t, Engine::Mysql))
-            .collect();
-        concerns(
-            &texts,
-            &statements,
-            production,
-            read_only,
-            tx_open,
-            manual,
-            true,
-        )
-        .map(|c| {
-            format!(
-                "{}\n--\n{}\n--\n{}",
-                c.text,
-                c.statements.join("\n"),
-                c.danger
-            )
-        })
-    }
-
-    #[test]
-    fn runs_ask_only_when_they_must() {
-        // Reads and safe writes outside production run straight away.
-        assert_eq!(
-            ask(
-                &["SELECT 1", "UPDATE t SET a = 1 WHERE id = 2"],
-                false,
-                false,
-                false,
-                false
-            ),
-            None
-        );
-        // Dangerous statements ask in every environment, showing the statement.
-        let d = ask(&["DELETE FROM orders"], false, false, false, false).unwrap();
-        assert!(
-            d.contains("without WHERE") && d.ends_with("DELETE FROM orders\n--\ntrue"),
-            "{d}"
-        );
-        assert!(ask(&["TRUNCATE t"], false, false, false, false).is_some());
-        assert!(ask(&["DROP TABLE t"], false, false, false, false).is_some());
-        // With the setting off they run; the caller keeps it on for Production.
-        let texts = vec!["DELETE FROM orders".to_owned()];
-        let st = vec![deadlock_core::classify::classify(&texts[0], Engine::Mysql)];
-        assert!(concerns(&texts, &st, false, false, false, false, false).is_none());
-        // Production asks before any change, not before reads.
-        let d = ask(&["INSERT INTO t VALUES (1)"], true, false, false, false).unwrap();
-        assert!(d.contains("production") && d.ends_with("false"), "{d}");
-        // The same concern twice is said once; each statement is shown once.
-        let d = ask(
-            &["DELETE FROM a", "DELETE FROM b"],
-            false,
-            false,
-            false,
-            false,
-        )
-        .unwrap();
-        assert_eq!(d.matches("without WHERE").count(), 1, "{d}");
-        assert!(d.contains("DELETE FROM a\nDELETE FROM b"), "{d}");
-        assert_eq!(
-            ask(&["SELECT 1", "SHOW TABLES"], true, false, false, false),
-            None
-        );
-        // Read-only connections refuse writes in the driver instead of asking.
-        assert_eq!(ask(&["DELETE FROM t"], true, true, false, false), None);
-    }
-
-    #[test]
-    fn implicit_commits_warn_inside_manual_transactions() {
-        let warn = |texts: &[&str], open: bool, manual: bool| {
-            ask(texts, false, false, open, manual)
-                .is_some_and(|d| d.contains("commits the open transaction"))
-        };
-        assert!(warn(&["CREATE TABLE t2 (a INT)"], true, true));
-        assert!(warn(&["LOCK TABLES t WRITE"], true, true));
-        // A write earlier in the same run opens the transaction.
-        assert!(warn(
-            &["INSERT INTO t VALUES (1)", "ALTER TABLE t ADD b INT"],
-            false,
-            true
-        ));
-        assert!(!warn(&["CREATE TABLE t2 (a INT)"], false, true));
-        assert!(!warn(
-            &["INSERT INTO t VALUES (1)", "CREATE TABLE t2 (a INT)"],
-            false,
-            false
-        ));
-        assert!(!warn(&["CREATE TEMPORARY TABLE t2 (a INT)"], true, true));
-    }
 
     #[test]
     fn messages_show_the_first_line() {

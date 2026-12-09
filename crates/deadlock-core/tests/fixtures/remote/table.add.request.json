@@ -1,0 +1,7 @@
+{
+  "id": 21,
+  "method": "table.add",
+  "params": {
+    "view": 5
+  }
+}

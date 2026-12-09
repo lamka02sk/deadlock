@@ -1,0 +1,22 @@
+{
+  "id": 50,
+  "result": {
+    "entries": [
+      {
+        "path": "reports",
+        "dir": true,
+        "modified": 1764000000000
+      },
+      {
+        "path": "reports/daily.sql",
+        "dir": false,
+        "modified": 1764000000123
+      },
+      {
+        "path": "seed.sql",
+        "dir": false,
+        "modified": 1763000000000
+      }
+    ]
+  }
+}

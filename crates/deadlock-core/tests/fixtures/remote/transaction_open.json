@@ -1,0 +1,7 @@
+{
+  "id": 42,
+  "error": {
+    "code": "transaction_open",
+    "message": "Commit or roll back before switching to Auto: the session has uncommitted changes."
+  }
+}

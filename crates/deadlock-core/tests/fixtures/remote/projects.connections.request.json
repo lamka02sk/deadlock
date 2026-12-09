@@ -1,0 +1,7 @@
+{
+  "id": 6,
+  "method": "projects.connections",
+  "params": {
+    "project": "/home/me/shop"
+  }
+}

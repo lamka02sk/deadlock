@@ -1260,6 +1260,12 @@ fn applies_long(cfg: &ServerConfig, x: &ConfigParam) -> &'static str {
         (Applies::Restart, _) if cfg.oracle && cfg.persist => {
             "Next server restart, from the spfile (SCOPE = SPFILE)"
         }
+        (Applies::Restart, _) if cfg.postgres => {
+            "Next server restart, from postgresql.auto.conf (ALTER SYSTEM)"
+        }
+        (Applies::Fixed, _) if cfg.postgres => {
+            "Fixed when the server is built or its data directory is created"
+        }
         (Applies::Fixed, _) if cfg.oracle => "Only from the root container (CDB$ROOT)",
         (Applies::Restart, _) if cfg.persist => "Next server restart",
         (Applies::Restart, _) => "Next server restart, from the option file",
@@ -1486,7 +1492,12 @@ fn detail(t: &ConfigTab, cx: &mut Context<ConfigTab>) -> impl IntoElement {
     if let Some(w) = cfg.who_can_set(x) {
         facts.push(fact("Who can set", w, &p));
     }
-    let mode = (cfg.persist && !cfg.redis && locked.is_none() && x.applies != Applies::Restart)
+    // PostgreSQL's ALTER SYSTEM always keeps the change: no choice to make.
+    let mode = (cfg.persist
+        && !cfg.redis
+        && !cfg.postgres
+        && locked.is_none()
+        && x.applies != Applies::Restart)
         .then(|| {
             let current = pending.map_or(Mode::Persist, |c| c.mode);
             let enabled = pending.is_some();
@@ -1670,8 +1681,9 @@ fn pending_panel(t: &ConfigTab, cx: &mut Context<ConfigTab>) -> Option<impl Into
             .collect()
     };
     let restart = names(&|_, x| x.applies == Applies::Restart);
-    let run_only =
-        names(&|c, x| cfg.persist && x.applies != Applies::Restart && c.mode == Mode::RunOnly);
+    let run_only = names(&|c, x| {
+        cfg.persist && !cfg.postgres && x.applies != Applies::Restart && c.mode == Mode::RunOnly
+    });
     let mut note = "Nothing is written until you apply.".to_owned();
     if !restart.is_empty() {
         note.push_str(&format!(

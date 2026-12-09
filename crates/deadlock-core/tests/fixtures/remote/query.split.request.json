@@ -1,0 +1,8 @@
+{
+  "id": 135,
+  "method": "query.split",
+  "params": {
+    "session": 2,
+    "text": "select * from orders;\nselect 2"
+  }
+}

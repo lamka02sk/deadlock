@@ -18,17 +18,17 @@ pub(super) fn structure(conn: &Connection, t: &TableRef) -> Result<TableStructur
     let table = texts(
         conn,
         "SELECT t.TABLESPACE_NAME, TO_CHAR(t.NUM_ROWS), c.COMMENTS, \
-           (SELECT 'Y' FROM ALL_MVIEWS m WHERE m.OWNER = t.OWNER AND m.MVIEW_NAME = t.TABLE_NAME) \
+           (SELECT 'Y' FROM ALL_MVIEWS m WHERE m.OWNER = t.OWNER AND m.MVIEW_NAME = t.TABLE_NAME), USER \
          FROM ALL_TABLES t LEFT JOIN ALL_TAB_COMMENTS c ON c.OWNER = t.OWNER \
            AND c.TABLE_NAME = t.TABLE_NAME \
          WHERE t.OWNER = :1 AND t.TABLE_NAME = :2 \
-         UNION ALL SELECT NULL, NULL, c.COMMENTS, 'V' FROM ALL_VIEWS v \
+         UNION ALL SELECT NULL, NULL, c.COMMENTS, 'V', USER FROM ALL_VIEWS v \
          LEFT JOIN ALL_TAB_COMMENTS c ON c.OWNER = v.OWNER AND c.TABLE_NAME = v.VIEW_NAME \
          WHERE v.OWNER = :3 AND v.VIEW_NAME = :4",
         &[owner, name, owner, name],
     )?;
     let Some(table) = table.first() else {
-        return Err(DriverError::Invalid(format!(
+        return Err(DriverError::NotFound(format!(
             "{owner}.{name} does not exist, or you may not read it"
         )));
     };
@@ -63,17 +63,30 @@ pub(super) fn structure(conn: &Connection, t: &TableRef) -> Result<TableStructur
     )?;
     let keys = texts(
         conn,
-        "SELECT c.CONSTRAINT_NAME, c.OWNER, c.TABLE_NAME, cc.COLUMN_NAME, r.OWNER, \
-           r.TABLE_NAME, rc.COLUMN_NAME, c.DELETE_RULE \
+        // Two branches, each driven by its own indexed side: an OR across both sides of
+        // the join scans the whole dictionary (60-90 ms against 5 ms with 2000 tables).
+        // The first one reads the referenced table off ALL_CONS_COLUMNS, without a second
+        // ALL_CONSTRAINTS; the second leaves out self-references, the first has them.
+        "SELECT * FROM ( \
+         SELECT c.CONSTRAINT_NAME, c.OWNER, c.TABLE_NAME, cc.COLUMN_NAME, rc.OWNER r_owner, \
+           rc.TABLE_NAME r_table, rc.COLUMN_NAME r_column, c.DELETE_RULE, cc.POSITION \
          FROM ALL_CONSTRAINTS c \
          JOIN ALL_CONS_COLUMNS cc ON cc.OWNER = c.OWNER AND cc.CONSTRAINT_NAME = c.CONSTRAINT_NAME \
-         JOIN ALL_CONSTRAINTS r ON r.OWNER = c.R_OWNER AND r.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME \
+         JOIN ALL_CONS_COLUMNS rc ON rc.OWNER = c.R_OWNER \
+           AND rc.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME AND rc.POSITION = cc.POSITION \
+         WHERE c.CONSTRAINT_TYPE = 'R' AND c.OWNER = :1 AND c.TABLE_NAME = :2 \
+         UNION ALL \
+         SELECT c.CONSTRAINT_NAME, c.OWNER, c.TABLE_NAME, cc.COLUMN_NAME, r.OWNER, r.TABLE_NAME, \
+           rc.COLUMN_NAME, c.DELETE_RULE, cc.POSITION \
+         FROM ALL_CONSTRAINTS r \
+         JOIN ALL_CONSTRAINTS c ON c.R_OWNER = r.OWNER AND c.R_CONSTRAINT_NAME = r.CONSTRAINT_NAME \
+         JOIN ALL_CONS_COLUMNS cc ON cc.OWNER = c.OWNER AND cc.CONSTRAINT_NAME = c.CONSTRAINT_NAME \
          JOIN ALL_CONS_COLUMNS rc ON rc.OWNER = r.OWNER AND rc.CONSTRAINT_NAME = r.CONSTRAINT_NAME \
            AND rc.POSITION = cc.POSITION \
-         WHERE c.CONSTRAINT_TYPE = 'R' AND (c.OWNER = :1 AND c.TABLE_NAME = :2 \
-           OR r.OWNER = :3 AND r.TABLE_NAME = :4) \
-         ORDER BY c.OWNER, c.TABLE_NAME, c.CONSTRAINT_NAME, cc.POSITION",
-        &[owner, name, owner, name],
+         WHERE r.OWNER = :3 AND r.TABLE_NAME = :4 AND c.CONSTRAINT_TYPE = 'R' \
+           AND NOT (c.OWNER = :5 AND c.TABLE_NAME = :6)) \
+         ORDER BY 2, 3, 1, 9",
+        &[owner, name, owner, name, owner, name],
     )?;
     let checks = texts(
         conn,
@@ -99,7 +112,7 @@ pub(super) fn structure(conn: &Connection, t: &TableRef) -> Result<TableStructur
     }
     if !s.view {
         // Sizes need the segment views: the user's own, else DBA_SEGMENTS if granted.
-        if let Ok((data, index)) = segments(conn, t) {
+        if let Ok((data, index)) = segments(conn, t, col(table, 4) == *owner) {
             (s.facts.data_bytes, s.facts.index_bytes) = (data, index);
         }
     }
@@ -127,11 +140,13 @@ pub(super) fn ddl(conn: &Connection, kind: &str, t: &TableRef) -> Result<String>
         &[],
     )?;
     // In VARCHAR2 pieces of 1000 characters (4000 bytes at most): a CLOB result trips
-    // the driver (see `super::literal`).
+    // the driver (see `super::literal`). ROWNUM keeps the subquery from merging, so
+    // GET_DDL runs once rather than once per piece (1.5 s against 85 ms on 80 columns).
     let rows = texts(
         conn,
         &format!(
-            "WITH d AS (SELECT /*+ MATERIALIZE */ DBMS_METADATA.GET_DDL({}, {}, {}) x FROM dual) \
+            "WITH d AS (SELECT x FROM (SELECT DBMS_METADATA.GET_DDL({}, {}, {}) x, ROWNUM n \
+               FROM dual)) \
              SELECT DBMS_LOB.SUBSTR(x, 1000, 1 + (LEVEL - 1) * 1000) FROM d \
              CONNECT BY LEVEL <= CEIL(DBMS_LOB.GETLENGTH(x) / 1000) ORDER BY LEVEL",
             literal(kind),
@@ -149,10 +164,7 @@ pub(super) fn ddl(conn: &Connection, kind: &str, t: &TableRef) -> Result<String>
 }
 
 /// Bytes in the table's segments (with its LOBs) and in its indexes'.
-fn segments(conn: &Connection, t: &TableRef) -> Result<(Option<u64>, Option<u64>)> {
-    let own = texts(conn, "SELECT USER FROM dual", &[])?
-        .first()
-        .is_some_and(|r| col(r, 0) == t.database);
+fn segments(conn: &Connection, t: &TableRef, own: bool) -> Result<(Option<u64>, Option<u64>)> {
     let from = if own {
         "USER_SEGMENTS s WHERE :1 IS NOT NULL"
     } else {

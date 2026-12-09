@@ -1,0 +1,18 @@
+{
+  "id": 63,
+  "result": {
+    "replace": [
+      9,
+      11
+    ],
+    "items": [
+      {
+        "label": "total",
+        "insert": "total",
+        "detail": "decimal(10,2)  orders",
+        "kind": "column"
+      }
+    ],
+    "loading": false
+  }
+}

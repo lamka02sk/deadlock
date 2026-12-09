@@ -1,0 +1,13 @@
+{
+  "id": 65,
+  "result": {
+    "keywords": [
+      "SELECT",
+      "FROM"
+    ],
+    "functions": [
+      "COUNT",
+      "NOW"
+    ]
+  }
+}

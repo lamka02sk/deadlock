@@ -5,7 +5,7 @@
 <h1 align="center">Deadlock</h1>
 
 <p align="center">
-  A native database IDE for MySQL, MariaDB, Oracle and Redis, written in Rust.
+  A native database IDE for MySQL, MariaDB, PostgreSQL, Oracle and Redis, written in Rust.
 </p>
 
 <p align="center">
@@ -35,6 +35,12 @@ next to your code.
 **Engines**
 
 - MySQL and MariaDB (one driver, the flavor is detected from the server).
+- PostgreSQL: one connection per database, its schemas in the tree; `search_path` as
+  the session's schema, `RAISE NOTICE` in Messages (per-row ones included), `$1` bind
+  variables, dollar-quoted bodies, functions, procedures, triggers, materialized views,
+  sequences, enum / composite types and domains, partitions marked in the tree, rows
+  edited by key or `ctid`, sessions from `pg_stat_activity`, settings with `ALTER SYSTEM`
+  (whole, or per setting where it was granted).
 - Oracle through a built-in Thin driver, or the Thick driver (ODPI-C) when the server
   needs Oracle Instant Client.
 - Redis: key browser with namespaces, server-side search, editors for strings, hashes,
@@ -93,6 +99,7 @@ by CI:
 |---|---|
 | Linux x86_64 | `deadlock_<version>_amd64.deb`, `Deadlock-<version>-x86_64.AppImage` |
 | macOS (Apple Silicon) | `Deadlock-<version>-arm64.dmg` |
+| Android 8.0 or newer | `Deadlock-<version>.apk`, the [companion app](#android-companion) |
 
 The macOS app is ad-hoc signed, not notarized. On first launch macOS blocks it until you
 allow it in System Settings, Privacy & Security, Open Anyway. There is no Windows package
@@ -163,14 +170,36 @@ selected rows, `Ctrl+Z` undoes a pending change, `Shift`+arrows extend the selec
 `Ctrl+Alt+N` sets NULL, `Ctrl+Alt+D` sets DEFAULT and `Ctrl+T` switches to the transposed
 view (one row as a column / value list).
 
+## Android companion
+
+`android/` holds a phone app that drives Deadlock running on your computer. The phone has
+no database drivers: connections, SSH tunnels and passwords stay on the computer, and the
+app talks to the desktop over your VPN. From the phone you can browse a project's
+databases, read and edit rows, run SQL in query and console tabs, change table structure
+and objects, edit the project's `.sql` files and create connections.
+
+It needs the desktop app running and a VPN between the phone and the computer (Tailscale
+or NetBird). The desktop's remote server is off by default.
+
+1. On the computer, open Settings → Remote, type the computer's VPN address and turn the
+   server on. The port is 47600 unless you change it.
+2. Start pairing there: the desktop shows a six-digit code, valid for 2 minutes.
+3. In the app, enter the address, the port and the code.
+
+Revoke the phone in Settings → Remote to unpair it. The app is not on an app store:
+install the `.apk` attached to a [release](https://github.com/lamka02sk/deadlock/releases),
+or build it from `android/` as [`android/README.md`](android/README.md) describes. What a
+paired phone can do, and how the link is protected, is in [SECURITY.md](SECURITY.md).
+
 ## Project layout
 
 | Path | What it is |
 |---|---|
-| `crates/deadlock-core` | UI-free library: drivers (MySQL/MariaDB, Oracle, Redis), SSH tunnels, project files and keychain, schema cache, completion, import/export, explain plans, history. Owns the tokio runtime. |
+| `crates/deadlock-core` | UI-free library: drivers (MySQL/MariaDB, PostgreSQL, Oracle, Redis), SSH tunnels, project files and keychain, schema cache, completion, import/export, explain plans, history. Owns the tokio runtime. |
 | `crates/deadlock` | The GPUI application: windows, sidebar, editors, data grid, object editors, settings, keymap. |
 | `vendor/` | Vendored `gpui-base` and `gpui-component` with Deadlock's patches, see [`vendor/gpui-base/PATCHES.md`](vendor/gpui-base/PATCHES.md). They are excluded from the workspace and built as dependencies. |
 | `packaging/` | `.deb` / AppImage (`linux/`) and `.dmg` (`macos/`) scripts used by CI. |
+| `android/` | The Android companion app (Kotlin, Jetpack Compose), see [`android/README.md`](android/README.md). |
 | `docker-compose.yml` | Databases and an SSH server for the integration tests. |
 
 The UI never blocks on I/O: it talks to `deadlock-core` over channels.
@@ -186,13 +215,15 @@ cargo test --workspace
 
 The engine tests are `#[ignore]`d because they need real servers. Start the databases
 and the SSH server from `docker-compose.yml` (MySQL 8.4 on 3306, MariaDB 11 on 3307,
-Oracle Free 23 on 1521, Redis 8 on 6379, OpenSSH on 2222; all bound to 127.0.0.1):
+PostgreSQL 18 on 5432 and over TLS only on 5433, Oracle Free 23 on 1521, Redis 8 on
+6379, OpenSSH on 2222; all bound to 127.0.0.1):
 
 ```sh
 docker compose up -d --wait
 cargo test -p deadlock-core --test engines -- --ignored --skip big_schema
 cargo test -p deadlock-core --test redis -- --ignored --test-threads 1
 DEADLOCK_TEST_ORACLE=thick cargo test -p deadlock-core --test engines -- --ignored --skip big_schema  # Thick driver, needs Instant Client
+docker compose up -d --wait postgres postgres-tls ssh && cargo test -p deadlock-core --test engines -- --ignored postgres  # PostgreSQL alone
 docker compose down
 ```
 
@@ -205,7 +236,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
 ## Status and roadmap
 
 Deadlock is at version 0.1 and under active development. The planned phases are built
-for all four engines; the per-phase notes, including known gaps, are in
+for all five engines; the per-phase notes, including known gaps, are in
 [PLAN.md](PLAN.md). Not done yet:
 
 - Windows packages.

@@ -1,0 +1,9 @@
+{
+  "id": 30,
+  "method": "query.run",
+  "params": {
+    "session": 2,
+    "text": "select * from orders;\nselect 2",
+    "at": 23
+  }
+}

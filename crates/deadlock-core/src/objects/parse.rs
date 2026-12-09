@@ -380,6 +380,357 @@ pub(crate) fn oracle_matview(ddl: &str) -> Option<(String, String, String)> {
     Some((query, start_with, next))
 }
 
+/// What the head of a PostgreSQL source says: `FUNCTION s.f(a int) RETURNS int …`,
+/// `TYPE t AS ENUM (…)`, `TRIGGER t BEFORE INSERT ON s.tbl …`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PgHeader {
+    /// Upper case: `FUNCTION`, `PROCEDURE`, `TYPE`, `DOMAIN`, `TRIGGER`.
+    pub kind: String,
+    pub schema: Option<String>,
+    pub name: String,
+    /// Routines: the text between the parentheses after the name.
+    pub args: Option<String>,
+    /// Functions: the `RETURNS` clause, white space collapsed; empty for none.
+    pub returns: String,
+    /// Triggers: the table after `ON`, and its schema when named.
+    pub table: Option<(Option<String>, String)>,
+}
+
+/// A PostgreSQL name token as the catalog stores it: quoted exact, else lower case.
+pub(crate) fn pg_name(tok: &str) -> String {
+    match tok.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Some(inner) => inner.replace("\"\"", "\""),
+        None => tok.to_lowercase(),
+    }
+}
+
+/// Words that end a function's `RETURNS` clause.
+const PG_ROUTINE_OPTIONS: &[&str] = &[
+    "LANGUAGE",
+    "AS",
+    "IMMUTABLE",
+    "STABLE",
+    "VOLATILE",
+    "STRICT",
+    "CALLED",
+    "RETURNS",
+    "SECURITY",
+    "EXTERNAL",
+    "PARALLEL",
+    "COST",
+    "ROWS",
+    "SET",
+    "WINDOW",
+    "LEAKPROOF",
+    "NOT",
+    "SUPPORT",
+    "TRANSFORM",
+    "BEGIN",
+    "RETURN",
+];
+
+/// PostgreSQL tokens with their parenthesis depth.
+fn pg_toks(text: &str) -> Vec<Tok<'_>> {
+    let mut depth = 0usize;
+    crate::split::tokens(text, Engine::Postgres)
+        .into_iter()
+        .map(|Range { start, end }| {
+            let s = &text[start..end];
+            if s == ")" {
+                depth = depth.saturating_sub(1);
+            }
+            let tok = Tok {
+                text: s,
+                at: start,
+                end,
+                depth,
+            };
+            if s == "(" {
+                depth += 1;
+            }
+            tok
+        })
+        .collect()
+}
+
+/// Reads the head of a PostgreSQL source (without `CREATE [OR REPLACE]`).
+pub(crate) fn pg_header(text: &str) -> Option<PgHeader> {
+    let t = pg_toks(text);
+    let mut i = 0;
+    if t.first()?.is("CONSTRAINT") {
+        i += 1;
+    }
+    let kind = t.get(i)?.text.to_ascii_uppercase();
+    if !matches!(
+        kind.as_str(),
+        "FUNCTION" | "PROCEDURE" | "TYPE" | "DOMAIN" | "TRIGGER"
+    ) {
+        return None;
+    }
+    let name = |at: usize| -> Option<(Option<String>, String, usize)> {
+        let first = t.get(at)?;
+        if t.get(at + 1).is_some_and(|d| d.text == ".") {
+            Some((
+                Some(pg_name(first.text)),
+                pg_name(t.get(at + 2)?.text),
+                at + 3,
+            ))
+        } else {
+            Some((None, pg_name(first.text), at + 1))
+        }
+    };
+    let (schema, object, next) = name(i + 1)?;
+    let mut h = PgHeader {
+        kind,
+        schema,
+        name: object,
+        args: None,
+        returns: String::new(),
+        table: None,
+    };
+    match h.kind.as_str() {
+        "FUNCTION" | "PROCEDURE" => {
+            let open = t.get(next).filter(|o| o.text == "(")?;
+            let close = closing(&t, next)?;
+            h.args = Some(text[open.end..t[close].at].trim().to_owned());
+            let rest = &t[close + 1..];
+            if rest.first().is_some_and(|r| r.is("RETURNS")) {
+                let start = rest[0].end;
+                let end = rest
+                    .iter()
+                    .skip(1)
+                    .find(|r| {
+                        r.depth == 0
+                            && PG_ROUTINE_OPTIONS.iter().any(|o| r.is(o))
+                            // `RETURNS SETOF x` and `TABLE (…)` keep going.
+                            && !r.is("SETOF")
+                    })
+                    .map_or(text.len(), |r| r.at);
+                h.returns = text[start..end]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+        }
+        "TRIGGER" => {
+            let on = (next..t.len()).find(|&k| t[k].depth == 0 && t[k].is("ON"))?;
+            let (s, table, _) = name(on + 1)?;
+            h.table = Some((s, table));
+        }
+        _ => {}
+    }
+    Some(h)
+}
+
+/// The parts of a PostgreSQL `DOMAIN name [AS] type …` source, as written.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PgDomain {
+    pub base: String,
+    pub collate: Option<String>,
+    pub default: Option<String>,
+    pub not_null: bool,
+    /// `CHECK (…)` with its name, `None` when the source names none.
+    pub checks: Vec<(Option<String>, String)>,
+}
+
+/// Reads a domain's source (without `CREATE`); `None` for anything else, or a clause
+/// it does not know.
+pub(crate) fn pg_domain(text: &str) -> Option<PgDomain> {
+    let t: Vec<Tok<'_>> = pg_toks(text)
+        .into_iter()
+        .filter(|x| x.text != ";")
+        .collect();
+    if !t.first()?.is("DOMAIN") {
+        return None;
+    }
+    let mut i = if t.get(2).is_some_and(|d| d.text == ".") {
+        4
+    } else {
+        2
+    };
+    if t.get(i)?.is("AS") {
+        i += 1;
+    }
+    let clause = |k: usize| {
+        let x = &t[k];
+        x.depth == 0
+            && (["COLLATE", "DEFAULT", "CONSTRAINT", "CHECK", "NULL"]
+                .iter()
+                .any(|w| x.is(w))
+                || (x.is("NOT") && t.get(k + 1).is_some_and(|n| n.is("NULL"))))
+    };
+    // The text of tokens `from..` up to the next clause, at least one token.
+    let upto = |from: usize| -> Option<(String, usize)> {
+        let first = t.get(from)?;
+        let end = (from + 1..t.len()).find(|&k| clause(k)).unwrap_or(t.len());
+        Some((text[first.at..t[end - 1].end].to_owned(), end))
+    };
+    if i >= t.len() || clause(i) {
+        return None;
+    }
+    let (base, mut i) = upto(i)?;
+    let mut d = PgDomain {
+        base,
+        ..PgDomain::default()
+    };
+    let mut name = None;
+    while let Some(x) = t.get(i) {
+        if x.is("COLLATE") {
+            let (c, end) = upto(i + 1)?;
+            d.collate = Some(c);
+            i = end;
+        } else if x.is("DEFAULT") {
+            let (v, end) = upto(i + 1)?;
+            d.default = Some(v);
+            i = end;
+        } else if x.is("NOT") {
+            d.not_null = true;
+            i += 2;
+        } else if x.is("NULL") {
+            i += 1;
+        } else if x.is("CONSTRAINT") {
+            name = Some(pg_name(t.get(i + 1)?.text));
+            i += 2;
+            continue;
+        } else if x.is("CHECK") {
+            if t.get(i + 1)?.text != "(" {
+                return None;
+            }
+            let close = closing(&t, i + 1)?;
+            let mut end = close;
+            if t.get(close + 1).is_some_and(|n| n.is("NOT"))
+                && t.get(close + 2).is_some_and(|v| v.is("VALID"))
+            {
+                end = close + 2;
+            }
+            d.checks
+                .push((name.take(), text[x.at..t[end].end].to_owned()));
+            i = end + 1;
+            continue;
+        } else {
+            return None;
+        }
+        // A name belongs to the CHECK (or NOT NULL) right after it.
+        name = None;
+    }
+    Some(d)
+}
+
+/// First words of PostgreSQL types written as several words.
+const PG_MULTIWORD: &[&str] = &[
+    "double",
+    "character",
+    "char",
+    "bit",
+    "timestamp",
+    "time",
+    "interval",
+    "national",
+    "varchar",
+];
+
+/// `a "My Type"[]` → `a`, `"My Type"[]`: words split at white space outside quotes.
+fn quoted_words(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut quoted) = (None::<usize>, false);
+    for (i, c) in text.char_indices() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                start.get_or_insert(i);
+            }
+            c if c.is_whitespace() && !quoted => {
+                if let Some(s) = start.take() {
+                    out.push(&text[s..i]);
+                }
+            }
+            _ => {
+                start.get_or_insert(i);
+            }
+        }
+    }
+    if let Some(s) = start {
+        out.push(&text[s..]);
+    }
+    out
+}
+
+/// Second words of the types in [`PG_MULTIWORD`].
+const PG_TYPE_CONTINUES: &[&str] = &[
+    "precision",
+    "varying",
+    "with",
+    "without",
+    "year",
+    "month",
+    "day",
+    "hour",
+    "minute",
+    "second",
+    "character",
+];
+
+/// The argument types of a routine's argument list, as its signature names it:
+/// modes, names and defaults left out (`OUT` arguments of functions too), types
+/// lower case unless quoted: `a integer, OUT b text, c int = 0` → `integer, int`.
+pub(crate) fn pg_arg_types(args: &str, procedure: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let (mut depth, mut start, mut quote) = (0i32, 0usize, None::<char>);
+    let mut pieces = Vec::new();
+    for (i, c) in args.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            (None, ',') if depth == 0 => {
+                pieces.push(&args[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    pieces.push(&args[start..]);
+    for piece in pieces {
+        let lower = piece.to_ascii_lowercase();
+        let cut = [" default ", "="]
+            .iter()
+            .filter_map(|m| lower.find(m))
+            .min()
+            .unwrap_or(piece.len());
+        let mut words = quoted_words(&piece[..cut]);
+        if words.is_empty() {
+            continue;
+        }
+        let mode = words[0].to_ascii_uppercase();
+        match mode.as_str() {
+            "OUT" if !procedure => continue,
+            "IN" | "OUT" | "INOUT" | "VARIADIC" => {
+                words.remove(0);
+            }
+            _ => {}
+        }
+        if words.len() >= 2 {
+            // `double precision`, `timestamp(3) with time zone`: no name in front.
+            let first = words[0].to_ascii_lowercase();
+            let base = first.split('(').next().unwrap_or_default();
+            let next = words[1].to_ascii_lowercase();
+            let continues = PG_TYPE_CONTINUES.iter().any(|c| next.starts_with(c));
+            if !(PG_MULTIWORD.contains(&base) && continues) {
+                words.remove(0);
+            }
+        }
+        let ty = words.join(" ");
+        parts.push(if ty.contains('"') {
+            ty
+        } else {
+            ty.to_lowercase()
+        });
+    }
+    parts.join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,5 +823,47 @@ mod tests {
             mysql_view_algorithm("CREATE ALGORITHM=MERGE DEFINER=`a`@`%` VIEW"),
             ViewAlgorithm::Merge
         );
+    }
+
+    #[test]
+    fn postgres_headers_name_the_object() {
+        let h = pg_header(
+            "FUNCTION public.\"Add\"(a integer, b integer DEFAULT 0)\n RETURNS SETOF integer\n \
+             LANGUAGE sql\nAS $$ select a + b $$",
+        )
+        .unwrap();
+        assert_eq!(h.kind, "FUNCTION");
+        assert_eq!(h.schema.as_deref(), Some("public"));
+        assert_eq!(h.name, "Add");
+        assert_eq!(h.args.as_deref(), Some("a integer, b integer DEFAULT 0"));
+        assert_eq!(h.returns, "SETOF integer");
+        let t = pg_header(
+            "TRIGGER Audit BEFORE INSERT OR UPDATE ON app.orders FOR EACH ROW \
+                           EXECUTE FUNCTION audit()",
+        )
+        .unwrap();
+        assert_eq!(t.name, "audit");
+        assert_eq!(t.table, Some((Some("app".into()), "orders".into())));
+        assert_eq!(pg_header("TYPE mood AS ENUM ('a')").unwrap().name, "mood");
+        assert_eq!(pg_header("VIEW v AS SELECT 1"), None);
+        let r =
+            pg_header("FUNCTION f() RETURNS TABLE (a int, b text) LANGUAGE sql AS $$x$$").unwrap();
+        assert_eq!(r.returns, "TABLE (a int, b text)");
+    }
+
+    #[test]
+    fn postgres_signatures_keep_only_types() {
+        assert_eq!(
+            pg_arg_types("a integer, OUT b text, c int = 0", false),
+            "integer, int"
+        );
+        assert_eq!(pg_arg_types("INOUT x numeric(10,2)", true), "numeric(10,2)");
+        assert_eq!(
+            pg_arg_types("double precision, ts timestamp with time zone", false),
+            "double precision, timestamp with time zone"
+        );
+        assert_eq!(pg_arg_types("VARIADIC vals text[]", false), "text[]");
+        assert_eq!(pg_arg_types("", false), "");
+        assert_eq!(pg_arg_types("\"My Type\"", false), "\"My Type\"");
     }
 }

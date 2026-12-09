@@ -1,0 +1,31 @@
+{
+  "id": 86,
+  "result": {
+    "object": {
+      "schema": "shop",
+      "name": "close_order",
+      "kind": "procedure"
+    },
+    "props": {
+      "kind": "routine",
+      "params": [
+        {
+          "mode": "in",
+          "name": "id",
+          "data_type": "INT",
+          "default": "",
+          "nocopy": false
+        }
+      ],
+      "returns": "",
+      "deterministic": false,
+      "data_access": null,
+      "security": "definer",
+      "comment": "",
+      "definer": "",
+      "result_cache": false,
+      "parallel_enable": false,
+      "body": "BEGIN\n  -- …\nEND"
+    }
+  }
+}

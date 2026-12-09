@@ -40,6 +40,7 @@ pub fn init(cx: &mut App) {
         saved: None,
     });
     apply_globals(cx);
+    crate::motion::apply(cx);
 }
 
 pub fn get(cx: &App) -> &Settings {
@@ -78,21 +79,63 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Settings)) {
             }
         }
     }
+    applied(&before, cx);
+    // The note goes away by itself.
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(SAVED_NOTE).await;
+        cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
+/// Applies what changed since `before` in every window.
+fn applied(before: &Settings, cx: &mut App) {
     let shortcuts = before.shortcuts != get(cx).shortcuts;
     let theme = before.theme != get(cx).theme;
     apply_globals(cx);
     if shortcuts {
         crate::keymap::apply(cx);
     }
+    if before.animations != get(cx).animations {
+        crate::motion::apply(cx);
+    }
+    if before.remote != get(cx).remote {
+        crate::remote::apply(cx);
+    }
     let fonts = before.ui_font != get(cx).ui_font || before.mono_font != get(cx).mono_font;
     if theme || fonts || before.ui_size != get(cx).ui_size {
         crate::theme::reapply(cx);
     }
     cx.refresh_windows();
-    // The note goes away by itself.
+}
+
+/// A phone changed the safety settings in `settings.toml`: takes those three keys from
+/// the file and applies them as [`update`] does, without writing the file back. The
+/// other keys stay as this app holds them.
+pub fn reload_safety(cx: &mut App) {
+    let Some(path) = cx.global::<SettingsState>().path.clone() else {
+        return;
+    };
+    let read = cx
+        .global::<crate::app::Db>()
+        .0
+        .spawn_blocking(move || Settings::load(&path));
     cx.spawn(async move |cx| {
-        cx.background_executor().timer(SAVED_NOTE).await;
-        cx.update(|cx| cx.refresh_windows());
+        let file = match read.await {
+            Ok(Ok(file)) => file,
+            Ok(Err(e)) => return eprintln!("deadlock: settings: {e}"),
+            Err(_) => return,
+        };
+        cx.update(|cx| {
+            let before = get(cx).clone();
+            let s = &mut cx.global_mut::<SettingsState>().settings;
+            s.tx_mode = file.tx_mode;
+            s.ask_dangerous = file.ask_dangerous;
+            s.keep_history = file.keep_history;
+            if *get(cx) != before {
+                applied(&before, cx);
+            }
+        });
     })
     .detach();
 }

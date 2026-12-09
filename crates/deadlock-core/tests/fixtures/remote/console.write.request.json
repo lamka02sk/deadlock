@@ -1,0 +1,10 @@
+{
+  "id": 58,
+  "method": "console.write",
+  "params": {
+    "project": "/home/me/shop",
+    "connection": "shop_dev",
+    "text": "select 1",
+    "modified": 1764000000456
+  }
+}

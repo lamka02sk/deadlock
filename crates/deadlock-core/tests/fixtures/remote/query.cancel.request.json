@@ -1,0 +1,7 @@
+{
+  "id": 35,
+  "method": "query.cancel",
+  "params": {
+    "session": 2
+  }
+}

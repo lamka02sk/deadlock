@@ -1,0 +1,8 @@
+{
+  "id": 53,
+  "method": "files.create",
+  "params": {
+    "project": "/home/me/shop",
+    "path": "reports/weekly.sql"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "id": 12,
+  "result": {
+    "sql": "CREATE TABLE `orders` (\n  `id` int unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB"
+  }
+}

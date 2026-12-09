@@ -1,0 +1,18 @@
+{
+  "id": 6,
+  "result": {
+    "connections": [
+      {
+        "id": "shop_prod",
+        "name": "Shop production",
+        "engine": "mysql",
+        "address": "mysql://app@db.internal:3306/shop?ssl-mode=REQUIRED",
+        "environment": "production",
+        "color": "#e5484d",
+        "read_only": true,
+        "keychain": true,
+        "ssh_tunnel": false
+      }
+    ]
+  }
+}

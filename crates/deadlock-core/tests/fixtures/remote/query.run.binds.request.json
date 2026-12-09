@@ -1,0 +1,13 @@
+{
+  "id": 34,
+  "method": "query.run",
+  "params": {
+    "session": 2,
+    "text": "select * from orders where id = $1 or note = $2",
+    "confirmed": true,
+    "binds": {
+      "$1": "42",
+      "$2": null
+    }
+  }
+}

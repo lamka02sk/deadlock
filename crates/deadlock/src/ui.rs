@@ -135,7 +135,7 @@ pub fn modal(
         .items_center()
         .justify_center()
         .bg(gpui_kit::hsla(0., 0., 0., 0.3))
-        .child(
+        .child(crate::motion::card(
             div()
                 .w(px(width))
                 .p(px(16.))
@@ -168,7 +168,20 @@ pub fn modal(
                         }),
                 )
                 .children(body),
-        )
+            "card-in",
+        ))
+}
+
+/// The shadow under a surface that floats over the window (dialogs), at `strength` of
+/// its full ink: the design's `Dialog` shadow.
+pub fn float_shadow(strength: f32) -> Vec<gpui_kit::BoxShadow> {
+    vec![gpui_kit::BoxShadow {
+        color: gpui_kit::hsla(0., 0., 10. / 255., 0.18 * strength.clamp(0., 1.)),
+        offset: gpui_kit::point(px(0.), px(16.)),
+        blur_radius: px(40.),
+        spread_radius: px(0.),
+        inset: false,
+    }]
 }
 
 /// A field label above its input, for [`modal`] bodies.

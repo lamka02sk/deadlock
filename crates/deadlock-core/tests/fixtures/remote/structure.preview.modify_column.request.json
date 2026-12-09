@@ -1,0 +1,29 @@
+{
+  "id": 71,
+  "method": "structure.preview",
+  "params": {
+    "session": 2,
+    "schema": "deadlock",
+    "table": "orders",
+    "action": {
+      "kind": "modify_column",
+      "name": "status",
+      "column": {
+        "name": "state",
+        "data_type": "varchar",
+        "length": "20",
+        "nullable": false,
+        "default": "'new'",
+        "auto_increment": false,
+        "comment": "",
+        "position": "first",
+        "on_update": false,
+        "collation": null,
+        "generated": null,
+        "invisible": false,
+        "srid": null,
+        "check": null
+      }
+    }
+  }
+}

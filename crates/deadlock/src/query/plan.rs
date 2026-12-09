@@ -14,7 +14,6 @@ use gpui_kit::{
 };
 
 use super::{QueryTab, TabEvent};
-use crate::assets::{Icon, icon};
 use crate::theme::{Palette, data_size, mono_font, small_size, tab_height};
 use crate::ui::Clickable as _;
 use crate::ui::{Kind as ButtonKind, button};
@@ -30,6 +29,8 @@ pub(super) struct PlanView {
     /// The selected step, by its position in [`Plan::walk`].
     pub selected: Option<usize>,
     pub collapsed: HashSet<usize>,
+    /// The step last opened or closed, for its chevron's turn.
+    pub turned: Option<crate::motion::Recent<usize>>,
     /// Per step: where the statement names its table.
     refs: Vec<Option<Reference>>,
 }
@@ -49,6 +50,7 @@ impl PlanView {
             text_view: false,
             selected,
             collapsed: HashSet::new(),
+            turned: None,
             refs,
         }
     }
@@ -342,19 +344,21 @@ fn tree(view: &PlanView, p: &Palette, cx: &mut Context<QueryTab>) -> impl IntoEl
             div()
                 .id(("plan-toggle", i))
                 .flex_none()
-                .child(icon(
-                    if collapsed {
-                        Icon::ChevronRight
-                    } else {
-                        Icon::ChevronDown
-                    },
+                .child(crate::motion::chevron(
+                    !collapsed,
+                    crate::motion::Recent::serial(
+                        view.turned.as_ref(),
+                        crate::motion::QUICK,
+                        |k| *k == i,
+                    ),
                     p.tx3,
                 ))
                 .clickable(cx.listener(move |this, _, _, cx| {
-                    if let Some(v) = &mut this.explained
-                        && !v.collapsed.remove(&i)
-                    {
-                        v.collapsed.insert(i);
+                    if let Some(v) = &mut this.explained {
+                        crate::motion::Recent::mark(&mut v.turned, i);
+                        if !v.collapsed.remove(&i) {
+                            v.collapsed.insert(i);
+                        }
                     }
                     cx.stop_propagation();
                     cx.notify();

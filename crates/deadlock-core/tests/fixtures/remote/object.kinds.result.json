@@ -1,0 +1,43 @@
+{
+  "id": 84,
+  "result": {
+    "kinds": [
+      {
+        "kind": "view",
+        "label": "view",
+        "group": "Views",
+        "can_rename": true
+      },
+      {
+        "kind": "procedure",
+        "label": "procedure",
+        "group": "Procedures",
+        "can_rename": false
+      },
+      {
+        "kind": "function",
+        "label": "function",
+        "group": "Functions",
+        "can_rename": false
+      },
+      {
+        "kind": "trigger",
+        "label": "trigger",
+        "group": "Triggers",
+        "can_rename": false
+      },
+      {
+        "kind": "event",
+        "label": "event",
+        "group": "Events",
+        "can_rename": true
+      },
+      {
+        "kind": "sequence",
+        "label": "sequence",
+        "group": "Sequences",
+        "can_rename": false
+      }
+    ]
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "id": 79,
+  "method": "structure.preview",
+  "params": {
+    "session": 2,
+    "schema": "deadlock",
+    "table": "orders",
+    "action": {
+      "kind": "rename_table",
+      "to": "purchases"
+    }
+  }
+}

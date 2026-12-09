@@ -1,0 +1,62 @@
+{
+  "id": 22,
+  "result": {
+    "count": 3,
+    "summary": "One update, one delete and one insert.",
+    "rows": [
+      {
+        "row": {
+          "loaded": 3
+        },
+        "mark": "D",
+        "cells": []
+      },
+      {
+        "row": {
+          "loaded": 12
+        },
+        "mark": "M",
+        "cells": [
+          {
+            "column": 1,
+            "value": "rush order",
+            "default": false
+          },
+          {
+            "column": 3,
+            "value": null,
+            "default": false
+          }
+        ]
+      },
+      {
+        "row": {
+          "added": 0
+        },
+        "mark": "A",
+        "cells": [
+          {
+            "column": 0,
+            "value": null,
+            "default": true
+          },
+          {
+            "column": 1,
+            "value": "new",
+            "default": false
+          },
+          {
+            "column": 2,
+            "value": null,
+            "default": true
+          },
+          {
+            "column": 3,
+            "value": "0x0A0B",
+            "default": false
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,7 +1,8 @@
 //! Saving an edited connection: in place by id, reconnecting only when the change
-//! reaches the server.
+//! reaches the server. Also taking in connections a phone added to `project.toml`.
 
 use deadlock_core::connection::{ConnectionConfig, keychain};
+use deadlock_core::project::Project;
 use gpui_kit::{Context, Window};
 
 use super::{Conn, Shell, ssh_entry};
@@ -212,6 +213,53 @@ impl Shell {
     }
 }
 
+/// The list `project.toml` holds now, then any connection only this window knows (its
+/// save failed), so no session or tab loses its connection.
+fn merged(mine: Vec<ConnectionConfig>, disk: Vec<ConnectionConfig>) -> Vec<ConnectionConfig> {
+    let only_mine: Vec<_> = mine
+        .into_iter()
+        .filter(|c| !disk.iter().any(|d| d.id == c.id))
+        .collect();
+    disk.into_iter().chain(only_mine).collect()
+}
+
+impl Shell {
+    /// A phone saved a connection: the connection list comes from disk, the rest of the
+    /// project stays as this window holds it. Sessions, tabs and the tree of every
+    /// connection already listed are left alone.
+    pub(crate) fn reload_connections(&mut self, cx: &mut Context<Self>) {
+        if self.deleted {
+            return;
+        }
+        let root = self.project.root().to_owned();
+        let read = cx
+            .global::<Db>()
+            .0
+            .spawn_blocking(move || Project::load_config(&root));
+        cx.spawn(async move |this, cx| {
+            let disk = match read.await {
+                Ok(Ok(config)) => config.connections,
+                Ok(Err(e)) => return eprintln!("deadlock: {e}"),
+                Err(_) => return,
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.deleted {
+                    return;
+                }
+                let mine = std::mem::take(&mut this.project.config.connections);
+                this.project.config.connections = merged(mine, disk);
+                this.tree_connections();
+                this.rebuild(cx);
+                if let Some(tab) = &this.settings_tab {
+                    tab.update(cx, |_, cx| cx.notify());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +287,19 @@ mod tests {
         let mut tunnel = old.clone();
         tunnel.ssh_tunnel = true;
         assert!(needs_reconnect(&old, &tunnel));
+    }
+
+    #[test]
+    fn a_reload_takes_the_files_list_and_keeps_unsaved_ones() {
+        let mut renamed = conn("a");
+        renamed.name = "renamed on disk".into();
+        let list = merged(
+            vec![conn("a"), conn("unsaved")],
+            vec![renamed, conn("phone")],
+        );
+        let ids: Vec<_> = list.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["a", "phone", "unsaved"]);
+        assert_eq!(list[0].name, "renamed on disk");
     }
 
     #[test]

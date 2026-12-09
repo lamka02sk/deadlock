@@ -9,11 +9,12 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, SslOpts};
 use tokio::sync::{Mutex, oneshot};
 
-use crate::classify::{Kind, Statement, classify};
+use crate::classify::{Kind, Statement, classify_in};
 use crate::connection::{ConnectionConfig, Encryption, Engine};
 use crate::diagram::Diagram;
 use crate::edit::{Change, ChangeKind, ColumnInfo, TableInfo, TableRef, pick_key, quote_ident};
 use crate::plan::{self, Plan};
+use crate::split::{Lexing, many_statements};
 use crate::structure::{
     Check, ForeignKey, Generated, Index, IndexPart, StructureColumn, TableFacts, TableStructure,
 };
@@ -47,16 +48,27 @@ pub struct Mysql {
     version: String,
     /// Writes are refused before sending; the session is also read-only on the server.
     read_only: bool,
+    /// How the server reads quotes in this session. Read once at connect on a read-only
+    /// session, which cannot change its `sql_mode`; the default elsewhere.
+    lexing: Lexing,
     mariadb: bool,
     /// The open transaction ran more than reads. With autocommit off the server opens
     /// one on any read too, and that one has nothing to commit.
     wrote: Arc<AtomicBool>,
 }
 
-fn opts(config: &ConnectionConfig, password: &str, ssl: Option<SslOpts>) -> Opts {
+/// `via`: the address to dial instead of the host (an SSH tunnel's end). The
+/// certificate is still checked against the host's name.
+fn opts(
+    config: &ConnectionConfig,
+    password: &str,
+    ssl: Option<SslOpts>,
+    via: Option<std::net::IpAddr>,
+) -> Opts {
     let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+    let ssl = ssl.map(|s| s.with_danger_tls_hostname_override(via.map(|_| config.host.clone())));
     OptsBuilder::default()
-        .ip_or_hostname(config.host.clone())
+        .ip_or_hostname(via.map_or_else(|| config.host.clone(), |ip| ip.to_string()))
         .tcp_port(config.port)
         .user(non_empty(&config.user))
         .pass(non_empty(password))
@@ -66,30 +78,38 @@ fn opts(config: &ConnectionConfig, password: &str, ssl: Option<SslOpts>) -> Opts
         .into()
 }
 
-pub async fn connect(config: &ConnectionConfig, password: &str) -> Result<Mysql> {
+/// `via`: see [`opts`].
+pub async fn connect(
+    config: &ConnectionConfig,
+    password: &str,
+    via: Option<std::net::IpAddr>,
+) -> Result<Mysql> {
     let lax = SslOpts::default().with_danger_accept_invalid_certs(true);
+    let opts = |ssl| opts(config, password, ssl, via);
     let (conn, opts) = match config.encryption {
-        Encryption::Off => open(opts(config, password, None)).await?,
-        Encryption::Require => open(opts(config, password, Some(lax))).await?,
-        Encryption::VerifyCertificate => {
-            open(opts(config, password, Some(SslOpts::default()))).await?
-        }
+        Encryption::Off => open(opts(None)).await?,
+        Encryption::Require => open(opts(Some(lax))).await?,
+        Encryption::VerifyCertificate => open(opts(Some(SslOpts::default()))).await?,
         // shortcut: a TLS failure and a sign-in failure look alike here, so any error
         // retries in plain text once.
-        Encryption::Prefer => match open(opts(config, password, Some(lax))).await {
+        Encryption::Prefer => match open(opts(Some(lax.clone()))).await {
             Ok(c) => c,
-            Err(_) => open(opts(config, password, None)).await?,
+            Err(_) => open(opts(None)).await?,
         },
     };
     let mut conn = conn;
     let raw: Option<String> = conn.query_first("SELECT VERSION()").await?;
     let raw = raw.unwrap_or_default();
+    let mut lexing = Lexing::default();
     if config.read_only {
         conn.query_drop("SET SESSION TRANSACTION READ ONLY").await?;
+        let mode: Option<String> = conn.query_first("SELECT @@SESSION.sql_mode").await?;
+        lexing = Lexing::of(&mode.unwrap_or_default());
     }
     Ok(Mysql {
         tunnel: None,
         read_only: config.read_only,
+        lexing,
         mariadb: raw.contains("MariaDB"),
         wrote: Arc::default(),
         id: conn.id(),
@@ -114,6 +134,18 @@ fn version_label(raw: &str) -> String {
     format!("{flavor} {number}")
 }
 
+impl Mysql {
+    /// What `text` does, read as this session's server reads it. Text the server could
+    /// run as more than one statement is a write, whatever its first one does.
+    fn statement(&self, text: &str) -> Statement {
+        let mut s = classify_in(text, Engine::Mysql, self.lexing);
+        if !s.changes() && many_statements(text) {
+            s.kind = Kind::Write;
+        }
+        s
+    }
+}
+
 impl Driver for Mysql {
     fn capabilities(&self) -> Capabilities {
         Capabilities::SQL
@@ -129,7 +161,7 @@ impl Driver for Mysql {
 
     fn execute<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<ResultStream>> {
         let conn = Arc::clone(&self.conn);
-        let statement = classify(text, Engine::Mysql);
+        let statement = self.statement(text);
         let wrote = Arc::clone(&self.wrote);
         let text = text.to_owned();
         Box::pin(async move {
@@ -155,7 +187,11 @@ impl Driver for Mysql {
     }
 
     fn classify<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<Statement>> {
-        Box::pin(async move { Ok(classify(text, Engine::Mysql)) })
+        Box::pin(async move { Ok(self.statement(text)) })
+    }
+
+    fn lexing(&self) -> Lexing {
+        self.lexing
     }
 
     fn set_auto_commit(&self, on: bool) -> BoxFuture<'_, Result<()>> {
@@ -255,6 +291,7 @@ impl Driver for Mysql {
                 estimated_rows,
                 backslash_escapes: crate::edit::backslash_escapes(&mode.unwrap_or_default()),
                 oracle: false,
+                postgres: false,
                 read_only: None,
             })
         })
@@ -273,7 +310,7 @@ impl Driver for Mysql {
                 )
                 .await?;
             let Some(table) = table else {
-                return Err(DriverError::Invalid(format!(
+                return Err(DriverError::NotFound(format!(
                     "{}.{} does not exist",
                     t.database, t.table
                 )));
@@ -402,9 +439,10 @@ impl Driver for Mysql {
     /// (the tree) on MySQL, `ANALYZE FORMAT=JSON` on MariaDB; both run the statement.
     fn explain<'a>(&'a self, statement: &'a str, analyze: bool) -> BoxFuture<'a, Result<Plan>> {
         Box::pin(async move {
-            if analyze && self.read_only {
-                let s = classify(statement, Engine::Mysql);
-                if s.changes() {
+            if self.read_only {
+                let s = self.statement(statement);
+                // Measuring runs the statement; a second one would run either way.
+                if s.changes() && (analyze || many_statements(statement)) {
                     return Err(DriverError::ReadOnly(s.verb));
                 }
             }
@@ -953,6 +991,7 @@ fn structure_from_rows(
         backslash_escapes: backslash,
         oracle: false,
         mariadb,
+        postgres: false,
     }
 }
 
@@ -1445,6 +1484,24 @@ fn parse_time(text: &str) -> Option<TimeDelta> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tunnel_is_dialled_while_the_host_names_the_certificate() {
+        let config = super::ConnectionConfig {
+            host: "db.internal".into(),
+            ..super::ConnectionConfig::new(super::Engine::Mysql)
+        };
+        let ssl = Some(super::SslOpts::default());
+        let direct = super::opts(&config, "", ssl.clone(), None);
+        assert_eq!(direct.ip_or_hostname(), "db.internal");
+        assert_eq!(direct.ssl_opts().unwrap().tls_hostname_override(), None);
+        let tunnelled = super::opts(&config, "", ssl, Some([127, 0, 0, 1].into()));
+        assert_eq!(tunnelled.ip_or_hostname(), "127.0.0.1");
+        assert_eq!(
+            tunnelled.ssl_opts().unwrap().tls_hostname_override(),
+            Some("db.internal")
+        );
+    }
+
     use super::*;
 
     #[test]

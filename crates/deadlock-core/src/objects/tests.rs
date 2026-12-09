@@ -1030,3 +1030,124 @@ fn triggers_follow_a_renamed_table_of_their_schema() {
     assert!(!view.follow_table_rename(&from, "sales"));
     assert!(!view.is_on_table(&from));
 }
+
+fn pg_domain_def(spec: &str) -> ObjectDefinition {
+    def(
+        Flavor::Postgres,
+        "app",
+        "price",
+        ObjectKind::Type,
+        Properties::Source(SourceProps {
+            spec: spec.into(),
+            body: String::new(),
+        }),
+    )
+}
+
+fn pg_respec(d: &ObjectDefinition, spec: &str) -> ChangePlan {
+    let draft = with(d, |p| {
+        if let Properties::Source(s) = p {
+            s.spec = spec.into();
+        }
+    });
+    plan(Flavor::Postgres, Some(d), &draft).unwrap()
+}
+
+#[test]
+fn pg_domain_sources_read_their_clauses() {
+    use super::parse::pg_domain;
+    let d = pg_domain(
+        "DOMAIN \"app\".\"price\" AS numeric(10,2)\n  COLLATE \"C\" DEFAULT (0)::numeric NOT NULL\n  \
+         CONSTRAINT \"price_check\" CHECK ((VALUE >= (0)::numeric)) NOT VALID\n  CHECK (VALUE < 100);",
+    )
+    .unwrap();
+    assert_eq!(d.base, "numeric(10,2)");
+    assert_eq!(d.collate.as_deref(), Some("\"C\""));
+    assert_eq!(d.default.as_deref(), Some("(0)::numeric"));
+    assert!(d.not_null);
+    assert_eq!(
+        d.checks,
+        [
+            (
+                Some("price_check".to_owned()),
+                "CHECK ((VALUE >= (0)::numeric)) NOT VALID".to_owned()
+            ),
+            (None, "CHECK (VALUE < 100)".to_owned()),
+        ]
+    );
+    // AS is optional; NULL is the default; a type of several words.
+    let d = pg_domain("domain d timestamp with time zone NULL DEFAULT now()").unwrap();
+    assert_eq!(d.base, "timestamp with time zone");
+    assert_eq!(d.default.as_deref(), Some("now()"));
+    assert!(!d.not_null);
+    assert!(pg_domain("TYPE t AS ENUM ('a')").is_none());
+    assert!(pg_domain("DOMAIN d AS int CHECK VALUE > 0").is_none());
+    assert!(pg_domain("DOMAIN d AS DEFAULT 1").is_none());
+}
+
+#[test]
+fn pg_domains_change_in_place() {
+    let d = pg_domain_def(
+        "DOMAIN \"app\".\"price\" AS numeric(10,2)\n  DEFAULT 0\n  CONSTRAINT \"positive\" CHECK ((VALUE > (0)::numeric))\n  CONSTRAINT \"small\" CHECK ((VALUE < (1000)::numeric))",
+    );
+    let p = pg_respec(
+        &d,
+        "DOMAIN app.price AS NUMERIC(10, 2)\n  NOT NULL\n  CONSTRAINT \"positive\"   CHECK ((VALUE > (0)::numeric))\n  CONSTRAINT small CHECK (VALUE < 500)\n  CONSTRAINT cents CHECK (VALUE = round(VALUE, 2))",
+    );
+    // `NUMERIC(10, 2)` and `numeric(10,2)` are told apart: written differently, it is a
+    // new base type, so this one is replaced.
+    assert_eq!(p.steps[0].kind, StepKind::Swap);
+    let p = pg_respec(
+        &d,
+        "DOMAIN app.price AS numeric(10,2)\n  NOT NULL\n  CONSTRAINT \"positive\"   CHECK ((VALUE > (0)::numeric))\n  CONSTRAINT small CHECK (VALUE < 500)\n  CONSTRAINT cents CHECK (VALUE = round(VALUE, 2))",
+    );
+    assert_eq!(p.steps.len(), 1);
+    assert_eq!(p.steps[0].kind, StepKind::Alter);
+    let q = "ALTER DOMAIN \"app\".\"price\"";
+    assert_eq!(
+        p.steps[0].statements,
+        [
+            format!("{q} DROP CONSTRAINT \"small\""),
+            format!("{q} DROP DEFAULT"),
+            format!("{q} SET NOT NULL"),
+            format!("{q} ADD CONSTRAINT \"small\" CHECK (VALUE < 500)"),
+            format!("{q} ADD CONSTRAINT \"cents\" CHECK (VALUE = round(VALUE, 2))"),
+        ]
+    );
+    assert!(p.atomic);
+    // A new name renames first, then alters under it.
+    let p = pg_respec(
+        &d,
+        "DOMAIN amount AS numeric(10,2) DEFAULT 1\n  CONSTRAINT \"positive\" CHECK ((VALUE > (0)::numeric))\n  CONSTRAINT \"small\" CHECK ((VALUE < (1000)::numeric))",
+    );
+    let kinds: Vec<_> = p.steps.iter().map(|s| s.kind).collect();
+    assert_eq!(kinds, [StepKind::Rename, StepKind::Alter]);
+    assert_eq!(
+        p.steps[0].statements,
+        ["ALTER TYPE \"app\".\"price\" RENAME TO \"amount\""]
+    );
+    assert_eq!(
+        p.steps[1].statements,
+        ["ALTER DOMAIN \"app\".\"amount\" SET DEFAULT 1"]
+    );
+    // Another base type, or an enum in its place: drop and create in one transaction.
+    let p = pg_respec(&d, "DOMAIN app.price AS integer");
+    assert_eq!(p.steps[0].kind, StepKind::Swap);
+    assert_eq!(
+        p.steps[0].statements,
+        [
+            "DROP TYPE \"app\".\"price\"",
+            "CREATE DOMAIN app.price AS integer"
+        ]
+    );
+    let p = pg_respec(&d, "TYPE price AS ENUM ('a')");
+    assert_eq!(p.steps[0].kind, StepKind::Swap);
+    // A source that is neither is refused.
+    let draft = with(&d, |p| {
+        if let Properties::Source(s) = p {
+            s.spec = "TABLE price (a int)".into();
+        }
+    });
+    let e = plan(Flavor::Postgres, Some(&d), &draft).unwrap_err();
+    assert!(e.contains("TYPE or DOMAIN"), "{e}");
+}

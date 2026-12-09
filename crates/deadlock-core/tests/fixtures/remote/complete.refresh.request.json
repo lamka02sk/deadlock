@@ -1,0 +1,7 @@
+{
+  "id": 64,
+  "method": "complete.refresh",
+  "params": {
+    "session": 2
+  }
+}

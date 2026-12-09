@@ -75,6 +75,8 @@ type Report = (String, Option<Deadlock>);
 #[derive(Default)]
 struct DeadlockView {
     open: bool,
+    /// When `open` last flipped, for the chevron's turn.
+    turned: Option<crate::motion::Recent<()>>,
     raw: bool,
     loading: bool,
     /// The report's text; `Ok(None)`: none detected since the server started.
@@ -278,6 +280,7 @@ impl SessionsTab {
 
     fn toggle_deadlock(&mut self, cx: &mut Context<Self>) {
         self.deadlock.open = !self.deadlock.open;
+        crate::motion::Recent::mark(&mut self.deadlock.turned, ());
         if self.deadlock.open {
             self.load_deadlock(cx);
         }
@@ -318,6 +321,10 @@ impl SessionsTab {
 
     /// Cancel statement (`end` false) or End session, after a confirmation that names
     /// the session, its user and its statement. Refresh waits while it is open.
+    fn postgres(&self) -> bool {
+        self.connection.engine == Engine::Postgres
+    }
+
     fn redis(&self) -> bool {
         self.connection.engine == Engine::Redis
     }
@@ -1377,6 +1384,8 @@ fn detail(t: &SessionsTab, snap: &Snapshot, cx: &mut Context<SessionsTab>) -> im
                         can_cancel,
                         if s.own {
                             "This screen's own session"
+                        } else if s.running && t.postgres() {
+                            "Stop the running statement (pg_cancel_backend); the session stays"
                         } else if s.running {
                             "Stop the running statement (KILL QUERY); the session stays"
                         } else {
@@ -1404,6 +1413,9 @@ fn detail(t: &SessionsTab, snap: &Snapshot, cx: &mut Context<SessionsTab>) -> im
                             "This screen's own session cannot be ended here"
                         } else if s.this_app {
                             "One of this app's sessions (KILL); Deadlock reconnects it"
+                        } else if t.postgres() {
+                            "Close the session (pg_terminate_backend); an open transaction rolls \
+                             back"
                         } else {
                             "Close the session (KILL); an open transaction rolls back"
                         },
@@ -1526,12 +1538,9 @@ fn deadlock_section(t: &SessionsTab, cx: &mut Context<SessionsTab>) -> impl Into
         .hover(|s| s.bg(p.hover))
         .clickable(cx.listener(|t, _, _, cx| t.toggle_deadlock(cx)))
         .tooltip(|window, cx| Tooltip::new("From SHOW ENGINE INNODB STATUS").build(window, cx))
-        .child(icon(
-            if d.open {
-                Icon::ChevronDown
-            } else {
-                Icon::ChevronRight
-            },
+        .child(crate::motion::chevron(
+            d.open,
+            crate::motion::Recent::serial(d.turned.as_ref(), crate::motion::QUICK, |_| true),
             p.tx3,
         ))
         .child("Last detected deadlock")

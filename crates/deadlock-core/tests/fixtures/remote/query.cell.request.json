@@ -1,0 +1,10 @@
+{
+  "id": 33,
+  "method": "query.cell",
+  "params": {
+    "result": 9,
+    "row": 0,
+    "column": 1,
+    "offset": 262144
+  }
+}

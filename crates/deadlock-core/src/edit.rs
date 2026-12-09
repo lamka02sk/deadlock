@@ -1,4 +1,4 @@
-//! Table data editing for MySQL and MariaDB: what a table's columns are, which
+//! Table data editing for MySQL, MariaDB, Oracle and PostgreSQL: what a table's columns are, which
 //! columns identify a row, the check of typed input against a column's type, the
 //! pending changes, and the SQL that applies them.
 
@@ -6,12 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
+use serde::{Deserialize, Serialize};
 
 use crate::connection::Engine;
 use crate::driver::{Row, Value};
 
 /// A table or view, by database and name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableRef {
     pub database: String,
     pub table: String,
@@ -29,7 +30,8 @@ pub struct ColumnInfo {
     pub auto_increment: bool,
     /// A virtual or stored generated column: the server computes it.
     pub generated: bool,
-    /// Oracle's `ROWID`: selected bare to identify rows, never edited.
+    /// Oracle's `ROWID`, PostgreSQL's `ctid`: selected bare to identify rows, never
+    /// edited.
     pub pseudo: bool,
 }
 
@@ -139,6 +141,8 @@ pub struct TableInfo {
     pub backslash_escapes: bool,
     /// Oracle: `"names"`, Oracle literals and `OFFSET … FETCH` paging.
     pub oracle: bool,
+    /// PostgreSQL: `"names"`, PostgreSQL literals and `LIMIT … OFFSET` paging.
+    pub postgres: bool,
     /// Why the rows cannot be changed although the table has a key (an external
     /// table), if so.
     pub read_only: Option<&'static str>,
@@ -161,21 +165,33 @@ impl TableInfo {
         }
     }
 
-    /// Said when rows are identified by something other than a key: Oracle's `ROWID`.
+    /// Said when rows are identified by something other than a key: Oracle's `ROWID`,
+    /// PostgreSQL's `ctid`.
     pub fn key_note(&self) -> Option<&'static str> {
         let rowid = self.key.as_ref().is_some_and(|k| {
             k.iter()
                 .any(|&i| self.columns.get(i).is_some_and(|c| c.pseudo))
         });
+        if self.postgres {
+            return rowid.then_some(
+                "Rows are identified by ctid: the table has no primary or unique key. Every \
+                 update moves a row to a new ctid, and VACUUM FULL moves them all.",
+            );
+        }
         rowid.then_some(
             "Rows are identified by ROWID: the table has no primary or unique key. A row \
              moved by the server (a partition change, a shrink) gets a new one.",
         )
     }
 
+    /// Double-quoted names: Oracle and PostgreSQL.
+    fn ansi(&self) -> bool {
+        self.oracle || self.postgres
+    }
+
     /// A column or table name, quoted for this engine.
     pub fn ident(&self, name: &str) -> String {
-        if self.oracle {
+        if self.ansi() {
             format!("\"{}\"", name.replace('"', "\"\""))
         } else {
             quote_ident(name)
@@ -208,18 +224,53 @@ impl TableInfo {
     fn literal(&self, v: &Value) -> Result<String, String> {
         if self.oracle {
             oracle_literal(v)
+        } else if self.postgres {
+            postgres_literal(v)
         } else {
             literal(v, self.backslash_escapes)
         }
     }
 
-    fn engine(&self) -> Engine {
+    /// The engine whose rules the SQL follows.
+    pub fn engine(&self) -> Engine {
         if self.oracle {
             Engine::Oracle
+        } else if self.postgres {
+            Engine::Postgres
         } else {
             Engine::Mysql
         }
     }
+}
+
+/// PostgreSQL literals: `TRUE` / `FALSE`, `'\\x…'` for `bytea`, quoted text for
+/// everything else that is not a number. Quoted literals take the column's type
+/// where they go (`set`, `values`, `=`), so dates, times, arrays and enums need no
+/// cast.
+///
+/// # Errors
+/// Decimal text that is not a number.
+pub fn postgres_literal(v: &Value) -> Result<String, String> {
+    Ok(match v {
+        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+        Value::Text(s) => quote_str(s, false),
+        Value::Bytes(b) => {
+            let mut out = String::with_capacity(5 + b.len() * 2);
+            out.push_str("'\\x");
+            for x in b {
+                let _ = write!(out, "{x:02x}");
+            }
+            out.push('\'');
+            out
+        }
+        Value::Float(f) if f.is_nan() => "'NaN'".into(),
+        Value::Float(f) if f.is_infinite() => {
+            if *f > 0. { "'Infinity'" } else { "'-Infinity'" }.into()
+        }
+        Value::Date(d) => format!("'{d}'"),
+        Value::DateTime(d) => format!("'{}'", d.format("%Y-%m-%d %H:%M:%S%.f")),
+        other => literal(other, false)?,
+    })
 }
 
 /// Oracle literals: `HEXTORAW('…')`, `DATE '…'`, `TIMESTAMP '…'`, quotes doubled.
@@ -449,6 +500,9 @@ pub fn insert_sql(t: &TableRef, info: &TableInfo, values: &[Edit]) -> Result<Str
             vals.push(info.literal(v)?);
         }
     }
+    if names.is_empty() && info.postgres {
+        return Ok(format!("insert into {} default values", info.qualified(t)));
+    }
     if names.is_empty() && info.oracle {
         // Oracle has no `() values ()`: the first column takes its default.
         let first = info
@@ -468,7 +522,8 @@ pub fn insert_sql(t: &TableRef, info: &TableInfo, values: &[Edit]) -> Result<Str
 }
 
 /// What a change does; each one must touch exactly one row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
     Update,
     Delete,
@@ -476,14 +531,15 @@ pub enum ChangeKind {
 }
 
 /// One statement of a submit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
     pub kind: ChangeKind,
     pub sql: String,
 }
 
 /// A row of the grid: one fetched from the server, or one added and not yet inserted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RowId {
     /// Index into the fetched rows.
     Loaded(usize),
@@ -1106,7 +1162,11 @@ pub fn count_sql(
 
 /// Scans literals as the session does (`NO_BACKSLASH_ESCAPES`).
 fn one_statement(sql: &str, info: &TableInfo) -> Result<(), String> {
-    if crate::split::split_in_mode(sql, info.engine(), info.backslash_escapes).len() == 1 {
+    let lexing = crate::split::Lexing {
+        backslash_escapes: info.backslash_escapes,
+        ..Default::default()
+    };
+    if crate::split::split_in_mode(sql, info.engine(), lexing).len() == 1 {
         Ok(())
     } else {
         Err("the where and order by fields must not end the statement (;)".into())
@@ -1659,5 +1719,64 @@ mod tests {
             Ok(Value::Decimal("1e-3".into()))
         );
         assert!(parse_input(&col("N", "number", "number"), "abc").is_err());
+    }
+
+    #[test]
+    fn postgres_sql_quotes_names_and_uses_ctid() {
+        let t = TableRef {
+            database: "public".into(),
+            table: "Or\"ders".into(),
+        };
+        let info = TableInfo {
+            columns: vec![
+                col("ok", "boolean", "boolean"),
+                col("raw", "longblob", "bytea"),
+                col("at", "timestamp", "timestamp without time zone"),
+                ColumnInfo {
+                    pseudo: true,
+                    ..col("ctid", "tid", "tid")
+                },
+            ],
+            key: Some(vec![3]),
+            postgres: true,
+            ..TableInfo::default()
+        };
+        assert!(info.key_note().unwrap().contains("ctid"));
+        let d = NaiveDate::from_ymd_opt(2026, 1, 2)
+            .and_then(|d| d.and_hms_opt(3, 4, 5))
+            .unwrap();
+        let row = [
+            Value::Bool(true),
+            Value::Bytes(vec![0xAB]),
+            Value::DateTime(d),
+            text("(0,1)"),
+        ];
+        let set = BTreeMap::from([
+            (0, Edit::Value(Value::Bool(false))),
+            (1, Edit::Value(Value::Bytes(vec![1, 0xFE]))),
+            (2, Edit::Value(Value::DateTime(d))),
+        ]);
+        assert_eq!(
+            update_sql(&t, &info, &row, &set).unwrap(),
+            "update \"public\".\"Or\"\"ders\" set \"ok\" = FALSE, \"raw\" = '\\x01fe', \
+             \"at\" = '2026-01-02 03:04:05' where ctid = '(0,1)'"
+        );
+        assert_eq!(
+            delete_sql(&t, &info, &row).unwrap(),
+            "delete from \"public\".\"Or\"\"ders\" where ctid = '(0,1)'"
+        );
+        assert_eq!(
+            insert_sql(&t, &info, &vec![Edit::Default; 4]).unwrap(),
+            "insert into \"public\".\"Or\"\"ders\" default values"
+        );
+        assert_eq!(
+            select_sql(&t, &info, "", "").unwrap(),
+            "select \"ok\", \"raw\", \"at\", ctid from \"public\".\"Or\"\"ders\""
+        );
+        assert_eq!(postgres_literal(&text("a\\b'c")).unwrap(), "'a\\b''c'");
+        assert_eq!(postgres_literal(&Value::Float(f64::NAN)).unwrap(), "'NaN'");
+        // A `;` inside a dollar-quoted filter does not end the statement.
+        assert!(count_sql(&t, &info, "note = $$a;b$$", None).is_ok());
+        assert!(count_sql(&t, &info, "1 = 1; drop table x", None).is_err());
     }
 }

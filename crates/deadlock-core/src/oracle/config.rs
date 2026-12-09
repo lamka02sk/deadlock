@@ -79,12 +79,14 @@ pub(super) fn read(conn: &Connection) -> Result<ServerConfig> {
         backslash_escapes: false,
         oracle: true,
         redis: false,
+        postgres: false,
         container: in_pdb.then(|| {
             format!(
                 "Changes apply to the pluggable database {con} only, not to the container \
                  database {cdb} or its other PDBs."
             )
         }),
+        settable: None,
     })
 }
 

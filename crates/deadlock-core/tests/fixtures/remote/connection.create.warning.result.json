@@ -1,0 +1,14 @@
+{
+  "id": 92,
+  "result": {
+    "id": "shop_staging",
+    "name": "Shop staging",
+    "engine": "mysql",
+    "address": "mysql://app@db.internal:3306/shop?ssl-mode=PREFERRED",
+    "environment": "staging",
+    "read_only": false,
+    "keychain": true,
+    "ssh_tunnel": false,
+    "warning": "keychain: Platform secure storage failure: no keyring"
+  }
+}

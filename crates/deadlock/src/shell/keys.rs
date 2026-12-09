@@ -1104,18 +1104,21 @@ pub(super) fn new_key_dialog(
             .into_any_element(),
     );
     Some(
-        modal(
-            "new-key",
-            440.,
-            format!("New key in {}", n.db),
-            Some("The key is created with its first value: Redis has no empty keys.".into()),
-            body,
-            &p,
+        crate::motion::scrim(
+            modal(
+                "new-key",
+                440.,
+                format!("New key in {}", n.db),
+                Some("The key is created with its first value: Redis has no empty keys.".into()),
+                body,
+                &p,
+            )
+            .on_action(cx.listener(|this, _: &input::Escape, _, cx| {
+                this.keys.new_key = None;
+                cx.notify();
+            })),
+            "scrim-in",
         )
-        .on_action(cx.listener(|this, _: &input::Escape, _, cx| {
-            this.keys.new_key = None;
-            cx.notify();
-        }))
         .into_any_element(),
     )
 }

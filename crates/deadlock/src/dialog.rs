@@ -498,74 +498,78 @@ impl Render for Dialog {
                 .child(label)
                 .clickable(cx.listener(move |this, _, _, cx| this.answer(i, cx)))
         });
-        div()
-            .key_context(CONTEXT)
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &Cancel, _, cx| {
-                let i = this.cancel_index();
-                this.answer(i, cx);
-            }))
-            .on_action(cx.listener(|this, _: &Confirm, _, cx| {
-                if let Some(i) = this.focused {
+        crate::motion::scrim(
+            div()
+                .key_context(CONTEXT)
+                .track_focus(&self.focus)
+                .on_action(cx.listener(|this, _: &Cancel, _, cx| {
+                    let i = this.cancel_index();
                     this.answer(i, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &Press, _, cx| {
-                match this.focused.filter(|_| this.keyboard) {
-                    Some(i) => this.answer(i, cx),
-                    // Space types into the field.
-                    None => cx.propagate(),
-                }
-            }))
-            .on_action(cx.listener(|this, _: &NextButton, _, cx| this.step(true, cx)))
-            .on_action(cx.listener(|this, _: &PrevButton, _, cx| this.step(false, cx)))
-            .id("dialog-scrim")
-            .occlude()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(24.))
-            .bg(hsla(0., 0., 10. / 255., 0.32))
-            .font_family(crate::theme::ui_font())
-            .text_size(crate::theme::ui_size())
-            .text_color(p.tx)
-            .child(
-                div()
-                    .id("dialog")
-                    .w_full()
-                    .max_w(px(480.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .p(px(20.))
-                    .bg(p.bg)
-                    .border_1()
-                    .border_color(p.line2)
-                    .rounded(px(10.))
-                    .shadow(vec![BoxShadow {
-                        color: hsla(0., 0., 10. / 255., 0.18),
-                        offset: point(px(0.), px(16.)),
-                        blur_radius: px(40.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
-                    .line_height(relative(1.4))
-                    .child(header)
-                    .children(field)
-                    .children(warning)
-                    .children(list)
-                    .children(waiting)
-                    .children(statement)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_end()
-                            .gap(px(8.))
-                            .children(buttons),
-                    ),
-            )
+                }))
+                .on_action(cx.listener(|this, _: &Confirm, _, cx| {
+                    if let Some(i) = this.focused {
+                        this.answer(i, cx);
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &Press, _, cx| {
+                    match this.focused.filter(|_| this.keyboard) {
+                        Some(i) => this.answer(i, cx),
+                        // Space types into the field.
+                        None => cx.propagate(),
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &NextButton, _, cx| this.step(true, cx)))
+                .on_action(cx.listener(|this, _: &PrevButton, _, cx| this.step(false, cx)))
+                .id("dialog-scrim")
+                .occlude()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.))
+                .bg(hsla(0., 0., 10. / 255., 0.32))
+                .font_family(crate::theme::ui_font())
+                .text_size(crate::theme::ui_size())
+                .text_color(p.tx)
+                .child(crate::motion::card(
+                    div()
+                        .id("dialog")
+                        .w_full()
+                        .max_w(px(480.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.))
+                        .p(px(20.))
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(p.line2)
+                        .rounded(px(10.))
+                        .shadow(vec![BoxShadow {
+                            color: hsla(0., 0., 10. / 255., 0.18),
+                            offset: point(px(0.), px(16.)),
+                            blur_radius: px(40.),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
+                        .line_height(relative(1.4))
+                        .child(header)
+                        .children(field)
+                        .children(warning)
+                        .children(list)
+                        .children(waiting)
+                        .children(statement)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .justify_end()
+                                .gap(px(8.))
+                                .children(buttons),
+                        ),
+                    "card-in",
+                )),
+            "scrim-in",
+        )
     }
 }
 

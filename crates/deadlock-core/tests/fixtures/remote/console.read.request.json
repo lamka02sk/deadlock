@@ -1,0 +1,8 @@
+{
+  "id": 57,
+  "method": "console.read",
+  "params": {
+    "project": "/home/me/shop",
+    "connection": "shop_dev"
+  }
+}

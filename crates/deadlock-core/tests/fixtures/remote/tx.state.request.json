@@ -1,0 +1,7 @@
+{
+  "id": 39,
+  "method": "tx.state",
+  "params": {
+    "session": 2
+  }
+}

@@ -7,6 +7,8 @@ use gpui::{
     prelude::FluentBuilder, px, rems,
 };
 use gpui_base::TestSupportExt as _;
+// Deadlock patch: the enter motion.
+use gpui::{Animation, AnimationExt as _};
 use gpui_base::input::CompletionHighlighter;
 use lsp_types::CompletionItem;
 
@@ -410,6 +412,9 @@ impl CompletionMenu {
     }
 }
 
+/// Deadlock patch: how long the list takes to fade in.
+const COMPLETION_ENTER_DURATION: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl Render for CompletionMenu {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
@@ -429,6 +434,7 @@ impl Render for CompletionMenu {
         let configured_max = editor.read(cx).lsp().completion_menu.max_width;
         let list = self.list.clone();
         let menu = cx.weak_entity();
+        let ring = crate::styled::popover_ring(cx);
 
         deferred(CaretAnchoredPopup::new(
             self.editor.clone(),
@@ -460,7 +466,23 @@ impl Render for CompletionMenu {
                             .test_support()
                             .max_w(max_width)
                             .min_w(px(120.))
-                            .child(List::new(&list).max_h(MAX_MENU_HEIGHT)),
+                            .child(List::new(&list).max_h(MAX_MENU_HEIGHT))
+                            // Deadlock patch: the list fades in over 100 ms when it opens
+                            // (not while it narrows), its shadow ramping in by the cube
+                            // of the fade as in `popover::dropdown_popup`. No slide: it
+                            // opens under the text being typed.
+                            .with_animation(
+                                "enter",
+                                Animation::new(COMPLETION_ENTER_DURATION)
+                                    .with_easing(crate::animation::ease_out_cubic),
+                                move |menu, delta| {
+                                    menu.opacity(delta)
+                                        .shadow(crate::styled::popover_shadow(
+                                            ring,
+                                            delta * delta * delta,
+                                        ))
+                                },
+                            ),
                     )
                     .when_some(selected_documentation, |this, documentation| {
                         let mut doc = match documentation {

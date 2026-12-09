@@ -12,6 +12,9 @@ use super::{
 };
 use crate::edit::{quote_ident, quote_str};
 
+mod postgres;
+pub(crate) use postgres::routine_parts;
+
 type Res<T> = Result<T, String>;
 
 /// Words Oracle reserves: names spelled like them are quoted.
@@ -134,10 +137,14 @@ fn plain(name: &str) -> bool {
 }
 
 /// A name quoted for `flavor`: backticks on MySQL; on Oracle bare when it is an
-/// upper-case plain name that is not reserved, else in double quotes (exact case).
+/// upper-case plain name that is not reserved, else in double quotes (exact case);
+/// always in double quotes on PostgreSQL.
 pub fn quote_name(flavor: Flavor, name: &str) -> String {
     if flavor.is_mysql() {
         return quote_ident(name);
+    }
+    if flavor == Flavor::Postgres {
+        return postgres::ident(name);
     }
     if plain(name) && name == name.to_ascii_uppercase() && !ORACLE_RESERVED.contains(&name) {
         name.to_owned()
@@ -147,14 +154,15 @@ pub fn quote_name(flavor: Flavor, name: &str) -> String {
 }
 
 /// A name typed in the editor as the server will store it: on Oracle a plain name
-/// is upper case (`calc_fee` → `CALC_FEE`), anything else stays exact. Applied to
-/// new and changed names; names read from the server are never changed.
+/// is upper case (`calc_fee` → `CALC_FEE`), on PostgreSQL lower case (`CalcFee` →
+/// `calcfee`), anything else stays exact. Applied to new and changed names; names
+/// read from the server are never changed.
 pub fn normalize_name(flavor: Flavor, typed: &str) -> String {
     let typed = typed.trim();
-    if flavor == Flavor::Oracle && plain(typed) {
-        typed.to_ascii_uppercase()
-    } else {
-        typed.to_owned()
+    match flavor {
+        Flavor::Oracle if plain(typed) => typed.to_ascii_uppercase(),
+        Flavor::Postgres if plain(typed) => typed.to_ascii_lowercase(),
+        _ => typed.to_owned(),
     }
 }
 
@@ -167,6 +175,9 @@ fn qualified(flavor: Flavor, schema: &str, name: &str) -> String {
 }
 
 fn qref(flavor: Flavor, o: &ObjectRef) -> String {
+    if flavor == Flavor::Postgres {
+        return postgres::qref(o);
+    }
     if flavor == Flavor::Oracle && o.kind == ObjectKind::Synonym && o.schema == "PUBLIC" {
         return quote_name(flavor, &o.name);
     }
@@ -409,6 +420,9 @@ pub fn plan(flavor: Flavor, old: Option<&ObjectDefinition>, new: &ObjectDraft) -
         }
     }
     let previous = old.map(|o| o.object.clone());
+    if flavor == Flavor::Postgres {
+        return postgres::plan(old, new, target);
+    }
     match (&new.props, old.map(|o| &o.props)) {
         (Properties::View(n), None) => view(flavor, target, None, n),
         (Properties::View(n), Some(Properties::View(o))) => {
@@ -606,6 +620,7 @@ fn rename_steps(b: &mut Builder, def: &ObjectDefinition, t: &ObjectRef) -> Res<(
 fn rename_sql(flavor: Flavor, o: &ObjectRef, to: &str) -> String {
     let to_q = qualified(flavor, &o.schema, to);
     match (flavor, o.kind) {
+        (Flavor::Postgres, _) => postgres::rename_sql(o, to),
         (Flavor::Oracle, ObjectKind::Trigger) => {
             format!(
                 "ALTER TRIGGER {} RENAME TO {}",
@@ -1140,6 +1155,8 @@ fn trigger(
         return Ok(b.done(ch));
     }
     match flavor {
+        // Planned in `postgres`.
+        Flavor::Postgres => return Err("PostgreSQL triggers are planned apart".into()),
         Flavor::Oracle => {
             if ch.has("Name") {
                 rename_steps(&mut b, def, &t)?;
@@ -1348,6 +1365,7 @@ fn sequence(
         return Err("MySQL has no sequences".into());
     }
     let oracle = flavor == Flavor::Oracle;
+    let pg = flavor == Flavor::Postgres;
     let start = integer("Start", &n.start)?;
     let increment = integer("Increment", &n.increment)?;
     let min = integer("Min value", &n.min)?;
@@ -1360,6 +1378,8 @@ fn sequence(
         ("NO MINVALUE", "NO MAXVALUE")
     };
     let cache_sql = |c: Option<&str>| match c {
+        // PostgreSQL caches at least one number: CACHE 1 is no cache.
+        None | Some("0") if pg => "CACHE 1".to_owned(),
         None | Some("0") => "NOCACHE".to_owned(),
         Some(c) => format!("CACHE {c}"),
     };
@@ -1406,7 +1426,7 @@ fn sequence(
         return Err("Start with is fixed after create on Oracle: use Restart with".into());
     }
     if ch.has("Name") {
-        if oracle {
+        if oracle || pg {
             rename_steps(&mut b, def, &t)?;
         } else {
             b.step(
@@ -1439,7 +1459,14 @@ fn sequence(
         parts.push(cache_sql(cache));
     }
     if ch.has("Cycle") {
-        parts.push(if n.cycle { "CYCLE" } else { "NOCYCLE" }.into());
+        parts.push(
+            match (n.cycle, pg) {
+                (true, _) => "CYCLE",
+                (false, true) => "NO CYCLE",
+                (false, false) => "NOCYCLE",
+            }
+            .into(),
+        );
     }
     if ch.has("Order") {
         parts.push(if n.order { "ORDER" } else { "NOORDER" }.into());
@@ -1665,9 +1692,12 @@ pub fn drop_plan(flavor: Flavor, o: &ObjectRef) -> ChangePlan {
 /// The engine cannot rename this object ([`ObjectKind::can_rename`]), or the name is empty.
 pub fn rename_plan(def: &ObjectDefinition, to: &str) -> Res<ChangePlan> {
     let flavor = def.flavor;
-    let to = normalize_name(flavor, to);
+    let mut to = normalize_name(flavor, to);
     if to.is_empty() {
         return Err("To finish: name.".into());
+    }
+    if flavor == Flavor::Postgres {
+        to = postgres::renamed(&def.object, &to);
     }
     let t = ObjectRef {
         name: to,
@@ -1688,6 +1718,9 @@ pub fn rename_plan(def: &ObjectDefinition, to: &str) -> Res<ChangePlan> {
 /// MySQL objects and Oracle sequences do not compile.
 pub fn recompile_plan(flavor: Flavor, o: &ObjectRef) -> Res<ChangePlan> {
     if flavor != Flavor::Oracle || o.kind == ObjectKind::Sequence {
+        if flavor == Flavor::Postgres {
+            return Err("PostgreSQL objects do not compile".into());
+        }
         return Err(format!(
             "{} {}s do not compile",
             flavor.label(),
@@ -1725,6 +1758,14 @@ pub fn revert_plan(current: &ObjectDefinition, previous: &ObjectDefinition) -> R
 /// A new object's starting draft in `schema`: the editor opens with it and Apply
 /// reads Create. The name is empty (source-first kinds name it in the text).
 pub fn template(flavor: Flavor, kind: ObjectKind, schema: &str) -> ObjectDraft {
+    if flavor == Flavor::Postgres
+        && let Some(props) = postgres::template(kind)
+    {
+        return ObjectDraft {
+            object: ObjectRef::new(schema, "", kind),
+            props,
+        };
+    }
     let oracle = flavor == Flavor::Oracle;
     let block = |inner: &str| {
         if oracle {

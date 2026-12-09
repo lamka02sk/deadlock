@@ -27,8 +27,8 @@ use gpui_kit::component::{Disableable as _, IndexPath};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter,
-    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, px, relative,
+    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px, relative,
 };
 
 use self::form::{Banner, Field, Tone, Widget};
@@ -134,6 +134,8 @@ pub struct ObjectTab {
     preview: String,
     section: Section,
     footer_open: bool,
+    /// When `footer_open` last flipped, for the chevron's turn.
+    footer_turned: Option<crate::motion::Recent<()>>,
     running: Option<(Purpose, ChangePlan)>,
     last: Option<ApplyOutcome>,
     banner: Option<Banner>,
@@ -142,6 +144,8 @@ pub struct ObjectTab {
     /// Packages and types: the body part.
     editor2: Option<Entity<EditorState>>,
     editor_subs: Vec<Subscription>,
+    /// The page the editors grow in: it scrolls instead of them.
+    page: ScrollHandle,
     renaming: Option<(Entity<InputState>, Subscription)>,
     then: Option<Then>,
     copied: bool,
@@ -190,6 +194,7 @@ impl ObjectTab {
             preview: String::new(),
             section: Section::Properties,
             footer_open: true,
+            footer_turned: None,
             running: None,
             last: None,
             banner: None,
@@ -197,6 +202,7 @@ impl ObjectTab {
             editor: None,
             editor2: None,
             editor_subs: Vec::new(),
+            page: ScrollHandle::new(),
             renaming: None,
             then,
             copied: false,
@@ -533,12 +539,14 @@ impl ObjectTab {
 
     fn build_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor_subs.clear();
-        let first = form::body(&self.draft).map(|(_, get, set)| (get(&self.draft), set));
-        let second =
-            (self.source_first() && form::source_has_body(self.draft.object.kind)).then(|| {
-                let (get, set) = form::source_body();
-                (get(&self.draft), set)
-            });
+        let first =
+            form::body(&self.draft, self.flavor).map(|(_, get, set)| (get(&self.draft), set));
+        let second = (self.source_first()
+            && form::source_has_body(self.draft.object.kind, self.flavor))
+        .then(|| {
+            let (get, set) = form::source_body();
+            (get(&self.draft), set)
+        });
         self.editor = first.map(|(v, set)| self.make_editor(v, set, window, cx));
         self.editor2 = second.map(|(v, set)| self.make_editor(v, set, window, cx));
     }
@@ -557,6 +565,7 @@ impl ObjectTab {
                 .line_number(true)
                 .soft_wrap(wrap)
                 .folding(false)
+                .grow_in(self.page.clone())
                 .default_value(value)
         });
         self.editor_subs
@@ -888,7 +897,7 @@ impl ObjectTab {
     fn sections(&self) -> Vec<(Section, String)> {
         let mut out = Vec::new();
         if self.source_first() {
-            let has_body = form::source_has_body(self.draft.object.kind);
+            let has_body = form::source_has_body(self.draft.object.kind, self.flavor);
             out.push((
                 Section::Spec,
                 if has_body { "Spec" } else { "Source" }.to_owned(),
@@ -1040,7 +1049,6 @@ fn editor_box(editor: &Entity<EditorState>, locked: bool, p: &Palette) -> Editor
     Editor::new(editor)
         .bordered(false)
         .readonly(locked)
-        .h_full()
         .font_family(mono_font())
         .text_size(editor_size())
         .line_height(px(22.))
@@ -1064,6 +1072,7 @@ impl ObjectTab {
                 .child(label)
                 .clickable(cx.listener(move |this, _, _, cx| {
                     this.section = s;
+                    this.page.set_offset(Default::default());
                     cx.notify();
                 }))
         });
@@ -1596,7 +1605,14 @@ impl ObjectTab {
                         .when(me, |d| d.child(div().text_color(p.tx3).child("this one")))
                 }));
         }
-        if let (Some((title, get, _)), Some(editor)) = (form::body(&self.draft), &self.editor) {
+        if let (Some((title, get, _)), Some(editor)) =
+            (form::body(&self.draft, self.flavor), &self.editor)
+        {
+            // A PostgreSQL trigger runs a trigger function: its body is the call.
+            let title = match (&self.draft.props, self.flavor) {
+                (Properties::Trigger(_), Flavor::Postgres) => "Executes (a trigger function call)",
+                _ => title,
+            };
             let dot = !self.new && get(&self.base) != get(&self.draft);
             let empty = self
                 .def
@@ -1618,7 +1634,6 @@ impl ObjectTab {
                 .child(
                     div()
                         .mx(px(16.))
-                        .h(px(320.))
                         .border_1()
                         .border_color(p.line2)
                         .rounded(RADIUS)
@@ -1639,6 +1654,7 @@ impl ObjectTab {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.page)
             .child(page)
             .into_any_element()
     }
@@ -1741,16 +1757,21 @@ impl ObjectTab {
         let locked = self.locked();
         let running = self.running.is_some();
         let k = crate::keymap::label("save", cx);
-        let chevron = if self.footer_open {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronRight
-        };
+        let chevron = crate::motion::chevron(
+            self.footer_open,
+            crate::motion::Recent::serial(
+                self.footer_turned.as_ref(),
+                crate::motion::QUICK,
+                |_| true,
+            ),
+            p.tx2,
+        );
         let toggle = button("statements-toggle", ButtonKind::Ghost, true, "", cx)
-            .child(icon(chevron, p.tx2))
+            .child(chevron)
             .child("Statements to run")
             .clickable(cx.listener(|this, _, _, cx| {
                 this.footer_open = !this.footer_open;
+                crate::motion::Recent::mark(&mut this.footer_turned, ());
                 cx.notify();
             }));
         let dim = |t: String| div().text_color(p.tx3).whitespace_nowrap().child(t);
@@ -1939,9 +1960,15 @@ impl ObjectTab {
         });
         let folded = (!self.footer_open && self.source_first() && ready).then(|| {
             div().px(px(16.)).pb(px(8.)).child(hint(
-                "Oracle compiles on create. If compiling fails, the new source is still \
+                if self.flavor == Flavor::Postgres {
+                    "Apply runs in one transaction: if a statement fails, nothing changes. A \
+                     changed signature or return type drops and creates the object, which \
+                     fails while other objects depend on it."
+                } else {
+                    "Oracle compiles on create. If compiling fails, the new source is still \
                      saved, marked INVALID, and its errors land in the Errors tab: nothing is \
-                     restored automatically.",
+                     restored automatically."
+                },
                 p,
             ))
         });
@@ -2048,20 +2075,27 @@ impl Render for ObjectTab {
                 let (get, _) = if self.section == Section::Body {
                     form::source_body()
                 } else {
-                    form::body(&self.draft).map_or(form::source_body(), |(_, g, s)| (g, s))
+                    form::body(&self.draft, self.flavor)
+                        .map_or(form::source_body(), |(_, g, s)| (g, s))
                 };
                 let dot = !self.new && get(&self.base) != get(&self.draft);
                 div()
+                    .id("object-code-page")
                     .flex_1()
                     .min_h_0()
-                    .flex()
-                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.page)
                     .child(section_head(
                         title,
                         dot,
                         Some(
                             hint(
-                                "PL/SQL editor. Ctrl+Space completes tables, columns and keywords.",
+                                if self.flavor == Flavor::Postgres {
+                                    "SQL editor. Ctrl+Space completes tables, columns and keywords."
+                                } else {
+                                    "PL/SQL editor. Ctrl+Space completes tables, columns and \
+                                     keywords."
+                                },
                                 &p,
                             )
                             .into_any_element(),
@@ -2070,8 +2104,6 @@ impl Render for ObjectTab {
                     ))
                     .child(
                         div()
-                            .flex_1()
-                            .min_h_0()
                             .mx(px(16.))
                             .mb(px(12.))
                             .border_1()

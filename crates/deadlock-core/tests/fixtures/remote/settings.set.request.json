@@ -1,0 +1,7 @@
+{
+  "id": 93,
+  "method": "settings.set",
+  "params": {
+    "ask_dangerous": false
+  }
+}

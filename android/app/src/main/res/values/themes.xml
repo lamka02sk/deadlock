@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Only the window behind Compose: no action bar, the canvas's bg while the app starts. -->
+    <style name="Theme.Deadlock" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/window</item>
+        <!-- Android 8's fingerprint dialog (androidx.biometric) is an AppCompat dialog: it needs an AppCompat theme. -->
+        <item name="alertDialogTheme">@style/Theme.AppCompat.DayNight.Dialog.Alert</item>
+    </style>
+    <color name="window">#FFFFFF</color>
+</resources>

@@ -51,7 +51,8 @@ pub struct Healing {
     manual: AtomicBool,
     /// The session may hold a transaction: a lost one was rolled back.
     in_tx: AtomicBool,
-    /// The last `USE` / `ALTER SESSION SET CURRENT_SCHEMA`, run again on a new session.
+    /// The last `USE` / `ALTER SESSION SET CURRENT_SCHEMA` / `SET search_path`, run
+    /// again on a new session.
     schema: Mutex<Option<String>>,
     /// The last reconnect failed: when, and why.
     failed: Mutex<Option<(Instant, String)>>,
@@ -97,7 +98,7 @@ impl Healing {
         let c = config.clone();
         let dial: Dial = Box::new(move || {
             let (c, p) = (c.clone(), password.clone());
-            Box::pin(async move { crate::driver::dial(&c, &p).await })
+            Box::pin(async move { crate::driver::dial(&c, &p, None).await })
         });
         Self::with_dial(config, driver, dial)
     }
@@ -241,7 +242,11 @@ impl Healing {
         } else if self.manual.load(Ordering::Relaxed) || s.kind == Kind::Transaction {
             self.in_tx.store(true, Ordering::Relaxed);
         }
-        if s.verb == "USE" || head.starts_with("ALTER SESSION SET CURRENT_SCHEMA") {
+        // PostgreSQL's `SET search_path` (`SET LOCAL` ends with its transaction).
+        let search_path = ["SET SEARCH_PATH", "SET SESSION SEARCH_PATH"]
+            .iter()
+            .any(|p| head.starts_with(p));
+        if s.verb == "USE" || head.starts_with("ALTER SESSION SET CURRENT_SCHEMA") || search_path {
             *lock(&self.schema) = Some(text.trim().to_owned());
         }
     }
@@ -282,6 +287,10 @@ impl Driver for Healing {
 
     fn classify<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<Statement>> {
         Box::pin(async move { self.driver().classify(text).await })
+    }
+
+    fn lexing(&self) -> crate::split::Lexing {
+        self.driver().lexing()
     }
 
     fn set_auto_commit(&self, on: bool) -> BoxFuture<'_, Result<()>> {
@@ -440,6 +449,10 @@ impl Driver for Healing {
 
     fn session_id(&self) -> Option<u64> {
         self.driver().session_id()
+    }
+
+    fn current_schema(&self) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async move { run!(self, true, |d| d.current_schema()).await })
     }
 
     fn link(&self) -> Option<watch::Receiver<Link>> {

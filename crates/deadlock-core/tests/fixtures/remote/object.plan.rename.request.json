@@ -1,0 +1,16 @@
+{
+  "id": 93,
+  "method": "object.plan",
+  "params": {
+    "session": 2,
+    "change": {
+      "kind": "rename",
+      "object": {
+        "schema": "shop",
+        "name": "order_totals",
+        "kind": "view"
+      },
+      "to": "totals"
+    }
+  }
+}

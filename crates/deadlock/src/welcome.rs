@@ -116,21 +116,28 @@ impl Render for Welcome {
             .bg(p.bg)
             .text_color(p.tx)
             .line_height(relative(1.4))
+            .child(crate::motion::wheel_glide(window, cx))
             .child(
-                div().id("welcome").size_full().overflow_y_scroll().child(
-                    div()
-                        .w_full()
-                        .max_w(px(640.))
-                        .mx_auto()
-                        .px(px(24.))
-                        .pt(px(48.))
-                        .pb(px(32.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(32.))
-                        .child(header)
-                        .child(recent),
-                ),
+                div()
+                    .id("welcome")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(crate::motion::rise_in(
+                        div()
+                            .w_full()
+                            .max_w(px(640.))
+                            .mx_auto()
+                            .px(px(24.))
+                            .pt(px(48.))
+                            .pb(px(32.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(32.))
+                            .child(header)
+                            .child(recent),
+                        "welcome-in",
+                        crate::motion::STANDARD,
+                    )),
             )
     }
 }

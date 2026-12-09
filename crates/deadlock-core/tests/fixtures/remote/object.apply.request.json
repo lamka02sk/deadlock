@@ -1,0 +1,33 @@
+{
+  "id": 87,
+  "method": "object.apply",
+  "params": {
+    "session": 2,
+    "change": {
+      "kind": "save",
+      "old": {
+        "schema": "shop",
+        "name": "order_totals",
+        "kind": "view"
+      },
+      "draft": {
+        "object": {
+          "schema": "shop",
+          "name": "order_totals",
+          "kind": "view"
+        },
+        "props": {
+          "kind": "view",
+          "algorithm": "undefined",
+          "definer": "app@%",
+          "security": "definer",
+          "check": "none",
+          "force": false,
+          "columns": "",
+          "query": "select `o`.`id` AS `id` from `shop`.`orders` `o`"
+        }
+      }
+    },
+    "confirmed": true
+  }
+}

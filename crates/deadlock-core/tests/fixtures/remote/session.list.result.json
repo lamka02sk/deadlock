@@ -1,0 +1,27 @@
+{
+  "id": 8,
+  "result": {
+    "sessions": [
+      {
+        "session": 2,
+        "project": "/home/me/shop",
+        "connection": "shop_prod",
+        "name": "Shop production",
+        "engine": "mysql",
+        "server_version": "MySQL 8.4.3",
+        "read_only": true,
+        "environment": "production",
+        "capabilities": {
+          "transactions": true,
+          "explain": true,
+          "structure": true,
+          "sessions": true,
+          "config": true,
+          "diagram": true
+        },
+        "manual": true,
+        "schema": "shop"
+      }
+    ]
+  }
+}

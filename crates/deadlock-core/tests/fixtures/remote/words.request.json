@@ -1,0 +1,7 @@
+{
+  "id": 65,
+  "method": "words",
+  "params": {
+    "engine": "mysql"
+  }
+}

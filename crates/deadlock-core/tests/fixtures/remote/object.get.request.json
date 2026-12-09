@@ -1,0 +1,12 @@
+{
+  "id": 85,
+  "method": "object.get",
+  "params": {
+    "session": 2,
+    "object": {
+      "schema": "shop",
+      "name": "order_totals",
+      "kind": "view"
+    }
+  }
+}

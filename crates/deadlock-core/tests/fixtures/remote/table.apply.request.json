@@ -1,0 +1,7 @@
+{
+  "id": 27,
+  "method": "table.apply",
+  "params": {
+    "view": 5
+  }
+}
