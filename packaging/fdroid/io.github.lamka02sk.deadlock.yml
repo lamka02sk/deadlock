@@ -13,7 +13,7 @@ Repo: https://github.com/lamka02sk/deadlock.git
 Builds:
   - versionName: 0.2.1
     versionCode: 201
-    commit: 0000000000000000000000000000000000000000
+    commit: FULL_HASH_OF_THE_TAG
     subdir: android/app
     gradle:
       - yes
